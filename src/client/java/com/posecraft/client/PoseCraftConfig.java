@@ -19,10 +19,10 @@ public final class PoseCraftConfig {
 
 	/**
 	 * The relay everyone uses unless they pick another. PoseCraft is in demo: the relay runs on the
-	 * developer's PC (shared through a tunnel such as playit.gg), so it is not always online.
-	 * TODO before sharing the mod: set this to the PC's public relay address.
+	 * developer's PC, shared through a playit.gg tunnel (no port: like a Minecraft server address,
+	 * the real port comes from the address's DNS record), so it is not always online.
 	 */
-	public static final String DEFAULT_RELAY = "ws://localhost:25580";
+	public static final String DEFAULT_RELAY = "mcgraw-political.tun.ply.gg";
 
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 	private static PoseCraftConfig instance;
@@ -41,7 +41,7 @@ public final class PoseCraftConfig {
 	public volatile PreviewStyle previewStyle = PreviewStyle.CAMERA;
 	/** Share your pose with (and see poses from) other PoseCraft players through the relay. */
 	public volatile boolean sharePoses = true;
-	/** Relay address ("host:port" or a ws:// URL); null or blank = {@link #DEFAULT_RELAY}. */
+	/** Relay address ("host" or "host:port", like a server address); null or blank = {@link #DEFAULT_RELAY}. */
 	public volatile String relayAddress;
 	/** Show "can't see you" / "out of frame" tips during play. */
 	public volatile boolean framingHints = true;
@@ -58,17 +58,15 @@ public final class PoseCraftConfig {
 		return a == null || a.isBlank();
 	}
 
-	/** The relay to connect to, or null if the address can't be understood. */
-	public java.net.URI relayUri() {
+	/**
+	 * The relay to connect to, written like a Minecraft server address ("host" or "host:port"),
+	 * or null if the address can't be understood.
+	 */
+	public net.minecraft.client.multiplayer.resolver.ServerAddress relayTarget() {
 		String a = usesDefaultRelay() ? DEFAULT_RELAY : relayAddress.trim();
-		if (!a.contains("://")) a = "ws://" + a;
-		try {
-			java.net.URI uri = new java.net.URI(a);
-			if (uri.getHost() == null || !(uri.getScheme().equals("ws") || uri.getScheme().equals("wss"))) return null;
-			return uri;
-		} catch (java.net.URISyntaxException e) {
-			return null;
-		}
+		a = a.replaceFirst("^[a-zA-Z]+://", "").replaceFirst("/+$", ""); // forgive pasted URLs
+		if (!net.minecraft.client.multiplayer.resolver.ServerAddress.isValidAddress(a)) return null;
+		return net.minecraft.client.multiplayer.resolver.ServerAddress.parseString(a);
 	}
 
 	/** Spring speed multiplier for the animation: 2x when snappy, 1x default, 0.5x when smooth. */

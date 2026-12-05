@@ -32,14 +32,14 @@ PoseCraft is in demo: the default relay runs on the developer's PC, so it isn't 
 ### Hosting a relay
 
 ```
-./gradlew :relay:jar
+./gradlew :relay:relayZip
 ```
 
-Copy `relay/build/libs/posecraft-relay.jar` and `relay/start-relay.bat` to the host machine (Java 21+) and run the .bat. It listens on port 25580. To let others reach it without sharing your home IP, use a tunnel such as [playit.gg](https://playit.gg). Players enter the address under Settings → Multiplayer → Relay Address.
+Unzip `relay/build/posecraft-relay.zip` on the host machine (Java 21+) and run `start-relay.bat`. It listens on port 25580, for programs on that machine only. To let others reach it without sharing your home IP, add a free "Minecraft Java" tunnel in [playit.gg](https://playit.gg) to `127.0.0.1:25580`: relay connections open like a Minecraft client joining a server, so Minecraft tunnels carry them. Players enter the address (like a server address) under Settings → Multiplayer → Relay Address.
 
 ### Testing on one machine
 
-Run the relay with `--offline` (skips account checks, for dev accounts only), then `./gradlew runClient` and `./gradlew runClient2` (a second window named "Friend"). Open a world to LAN in one and join it from the other.
+Run the relay with `--offline` (`java -jar relay/build/libs/posecraft-relay.jar --offline`) (skips account checks, for dev accounts only), then `./gradlew runClient` and `./gradlew runClient2` (a second window named "Friend"). Set Relay Address to `localhost:25580` in both, open a world to LAN in one and join it from the other.
 
 ## Building
 

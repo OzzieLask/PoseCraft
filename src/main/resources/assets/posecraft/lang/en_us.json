@@ -69,7 +69,7 @@
 	"posecraft.settings.share.tooltip": "Show your poses to other PoseCraft players near you, and see theirs. Works on any server: poses go through the PoseCraft relay. Only joint angles are sent, never camera images.",
 	"posecraft.settings.relay": "Relay Address",
 	"posecraft.settings.relay.hint": "Default relay (demo)",
-	"posecraft.settings.relay.tooltip": "Leave empty to use the default relay. Enter host:port to use your own (players only see each other on the same relay).",
+	"posecraft.settings.relay.tooltip": "Leave empty to use the default relay. To use another, enter its address like a server address (host or host:port). Players only see each other on the same relay.",
 	"posecraft.settings.relay.status.connected": "Relay: connected (%s online)",
 	"posecraft.settings.relay.status.connecting": "Relay: connecting...",
 	"posecraft.settings.relay.status.offline_demo": "Relay: offline (demo)",

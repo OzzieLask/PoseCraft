@@ -4,7 +4,16 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.BindException;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -19,25 +28,24 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import org.java_websocket.WebSocket;
-import org.java_websocket.drafts.Draft_6455;
-import org.java_websocket.extensions.DefaultExtension;
-import org.java_websocket.protocols.Protocol;
-import org.java_websocket.handshake.ClientHandshake;
-import org.java_websocket.server.WebSocketServer;
 
 /**
  * The PoseCraft relay: forwards each player's pose to the other PoseCraft players near them, on
  * any Minecraft server, without the server needing the mod.
  *
- * <p><b>Protocol</b> (WebSocket; text messages are JSON, poses are binary):
+ * <p><b>Connection</b>: plain TCP that opens with a Minecraft handshake, then frames (see
+ * {@link Wire}). This passes through playit.gg "Minecraft Java" tunnels and port forwarding alike.
+ *
+ * <p><b>Protocol</b> (text frames are JSON, poses are binary frames):
  * <ol>
  *   <li>Relay → client: {@code {"t":"hello","protocol":1,"challenge":"…","auth":true}}</li>
  *   <li>Client tells Mojang it is "joining a server" named by the challenge (the same thing a
@@ -52,16 +60,17 @@ import org.java_websocket.server.WebSocketServer;
  * </ol>
  * The relay never sees camera images: only joint angles.
  */
-public final class Relay extends WebSocketServer {
+public final class Relay {
 	static final int PROTOCOL = 1;
 	private static final int DEFAULT_PORT = 25580;
-	private static final int MAX_FRAME_BYTES = 16 * 1024;
 	private static final int MAX_POSE_BYTES = 256;
 	private static final int MAX_WATCH = 256;
 	private static final int MAX_CONNECTIONS = 500;
 	/** Poses per second a client may send (it sends ~20); extra ones are dropped. */
 	private static final double POSE_RATE = 40;
-	private static final long LOGIN_TIMEOUT_MS = 15_000;
+	private static final int LOGIN_TIMEOUT_MS = 15_000;
+	/** A connection that sends nothing (not even a keepalive) for this long is dropped. */
+	private static final int IDLE_TIMEOUT_MS = 60_000;
 	private static final String DISCOVERY_URL = "https://discovery.minecraftservices.com/minecraft/client";
 	private static final String DEFAULT_VERIFY_URL = "https://sessionserver.mojang.com/session/minecraft/hasJoined";
 
@@ -74,26 +83,72 @@ public final class Relay extends WebSocketServer {
 		return t;
 	});
 	private volatile String verifyUrl = DEFAULT_VERIFY_URL;
+	private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
 
-	// All state below is guarded by "this".
+	// Guarded by "this".
 	private final Map<UUID, Session> players = new HashMap<>();
 
 	/** One connected client. */
 	private static final class Session {
-		final WebSocket conn;
+		private static final byte[] CLOSE = new byte[0];
+
+		final Socket socket;
 		final String challenge;
 		final long openedAt = System.currentTimeMillis();
+		private final BlockingQueue<byte[]> outbox = new ArrayBlockingQueue<>(512);
+		volatile boolean closed;
+		// Guarded by the relay's lock.
 		UUID uuid;
 		String name;
-		boolean loginSent, authed, closed;
+		boolean loginSent, authed;
 		Set<UUID> watching = Set.of();
 		boolean performing;
 		double tokens = POSE_RATE;
 		long lastRefill = System.nanoTime();
 
-		Session(WebSocket conn, String challenge) {
-			this.conn = conn;
+		Session(Socket socket, String challenge) {
+			this.socket = socket;
 			this.challenge = challenge;
+			Thread.ofVirtual().name("relay-writer").start(this::writeLoop);
+		}
+
+		void sendText(String json) {
+			send(Wire.frame(Wire.TEXT, json.getBytes(StandardCharsets.UTF_8)));
+		}
+
+		/** Queues a frame. A client too slow to keep up is disconnected rather than buffered forever. */
+		void send(byte[] frame) {
+			if (closed) return;
+			if (!outbox.offer(frame)) close();
+		}
+
+		/** Sends what's queued, then closes. */
+		void closeAfterSending() {
+			if (!outbox.offer(CLOSE)) close();
+		}
+
+		void close() {
+			closed = true;
+			try {
+				socket.close();
+			} catch (IOException ignored) {
+			}
+		}
+
+		private void writeLoop() {
+			try (OutputStream out = new BufferedOutputStream(socket.getOutputStream())) {
+				while (!closed) {
+					byte[] frame = outbox.poll(30, TimeUnit.SECONDS);
+					if (frame == null) continue;
+					if (frame == CLOSE) break;
+					out.write(frame);
+					if (outbox.isEmpty()) out.flush();
+				}
+				out.flush();
+			} catch (IOException | InterruptedException ignored) {
+			} finally {
+				close();
+			}
 		}
 
 		boolean takeToken() {
@@ -106,11 +161,8 @@ public final class Relay extends WebSocketServer {
 		}
 	}
 
-	Relay(InetSocketAddress address, boolean verifyAccounts) {
-		super(address, List.of(new Draft_6455(List.of(new DefaultExtension()), List.of(new Protocol("")), MAX_FRAME_BYTES)));
+	Relay(boolean verifyAccounts) {
 		this.verifyAccounts = verifyAccounts;
-		setConnectionLostTimeout(30);
-		setReuseAddr(true);
 	}
 
 	public static void main(String[] args) throws Exception {
@@ -133,53 +185,95 @@ public final class Relay extends WebSocketServer {
 				}
 			}
 		}
-		Relay relay = new Relay(new InetSocketAddress(bind, port), !offline);
+		Relay relay = new Relay(!offline);
 		if (offline) {
 			log("WARNING: --offline: accounts are NOT verified. Anyone can claim any name. Use only for local testing.");
 		} else {
 			relay.discoverVerifyUrl();
 		}
-		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-			try {
-				relay.stop(1000);
-			} catch (InterruptedException ignored) {
-			}
-		}));
-		relay.start();
+		relay.run(new InetSocketAddress(bind, port));
 	}
 
-	@Override
-	public void onStart() {
-		log("PoseCraft relay listening on port " + getPort() + (verifyAccounts ? "" : " (offline mode)") + ". Press Ctrl+C to stop.");
-		timer.scheduleAtFixedRate(this::housekeeping, 5, 5, TimeUnit.SECONDS);
+	private void run(InetSocketAddress address) throws IOException {
+		ServerSocket server = new ServerSocket();
+		server.setReuseAddress(true);
+		try {
+			server.bind(address, 64);
+		} catch (BindException e) {
+			log("Can't use port " + address.getPort() + ": is another relay (or program) already using it?");
+			System.exit(1);
+		}
+		log("PoseCraft relay listening on port " + address.getPort() + (verifyAccounts ? "" : " (offline mode)") + ". Press Ctrl+C to stop.");
+		timer.scheduleAtFixedRate(this::housekeeping, 15, 15, TimeUnit.SECONDS);
+		while (true) {
+			Socket socket = server.accept();
+			Thread.ofVirtual().name("relay-reader").start(() -> serve(socket));
+		}
 	}
 
-	@Override
-	public void onOpen(WebSocket conn, ClientHandshake handshake) {
-		synchronized (this) {
-			if (getConnections().size() > MAX_CONNECTIONS) {
-				sendError(conn, "full");
+	/** Reads one client's connection until it ends. */
+	private void serve(Socket socket) {
+		Session s = null;
+		try {
+			socket.setTcpNoDelay(true);
+			socket.setSoTimeout(LOGIN_TIMEOUT_MS);
+			InputStream in = new BufferedInputStream(socket.getInputStream());
+			Wire.skipProxyHeader(in);
+			Wire.readHandshake(in);
+
+			byte[] bytes = new byte[16];
+			random.nextBytes(bytes);
+			s = new Session(socket, HexFormat.of().formatHex(bytes));
+			if (sessions.size() >= MAX_CONNECTIONS) {
+				sendError(s, "full");
 				return;
 			}
+			sessions.add(s);
+			JsonObject hello = new JsonObject();
+			hello.addProperty("t", "hello");
+			hello.addProperty("protocol", PROTOCOL);
+			hello.addProperty("challenge", s.challenge);
+			hello.addProperty("auth", verifyAccounts);
+			s.sendText(hello.toString());
+
+			while (!s.closed) {
+				Wire.Frame frame = Wire.readFrame(in);
+				switch (frame.kind()) {
+					case Wire.TEXT -> onText(s, new String(frame.payload(), StandardCharsets.UTF_8));
+					case Wire.BINARY -> onBinary(s, frame.payload());
+					default -> { } // keepalive / unknown
+				}
+			}
+		} catch (SocketTimeoutException e) {
+			// idle or never logged in
+		} catch (IOException e) {
+			// disconnected, or not a PoseCraft client
+			if (s == null) logRejected(e);
+		} finally {
+			if (s != null) onClose(s);
+			else {
+				try {
+					socket.close();
+				} catch (IOException ignored) {
+				}
+			}
 		}
-		byte[] bytes = new byte[16];
-		random.nextBytes(bytes);
-		Session s = new Session(conn, HexFormat.of().formatHex(bytes));
-		conn.setAttachment(s);
-		JsonObject hello = new JsonObject();
-		hello.addProperty("t", "hello");
-		hello.addProperty("protocol", PROTOCOL);
-		hello.addProperty("challenge", s.challenge);
-		hello.addProperty("auth", verifyAccounts);
-		conn.send(hello.toString());
 	}
 
-	@Override
-	public void onClose(WebSocket conn, int code, String reason, boolean remote) {
-		Session s = conn.getAttachment();
-		if (s == null) return;
+	private volatile long lastRejectLog;
+
+	/** Notes a connection that wasn't a PoseCraft client (at most once a minute, to keep the log readable). */
+	private void logRejected(Exception e) {
+		long now = System.currentTimeMillis();
+		if (now - lastRejectLog < 60_000) return;
+		lastRejectLog = now;
+		log("Ignored a connection that wasn't a PoseCraft client (" + e.getMessage() + ")");
+	}
+
+	private void onClose(Session s) {
+		s.close();
+		sessions.remove(s);
 		synchronized (this) {
-			s.closed = true;
 			if (s.authed && players.get(s.uuid) == s) {
 				players.remove(s.uuid);
 				if (s.performing) forward(s, new byte[] {2});
@@ -188,26 +282,12 @@ public final class Relay extends WebSocketServer {
 		}
 	}
 
-	@Override
-	public void onError(WebSocket conn, Exception ex) {
-		if (conn == null) {
-			log("Relay error: " + ex);
-			if (ex instanceof java.net.BindException) {
-				log("Is another relay (or program) already using port " + getPort() + "?");
-				System.exit(1);
-			}
-		}
-	}
-
-	@Override
-	public void onMessage(WebSocket conn, String message) {
-		Session s = conn.getAttachment();
-		if (s == null) return;
+	private void onText(Session s, String message) {
 		JsonObject json;
 		try {
 			json = JsonParser.parseString(message).getAsJsonObject();
 		} catch (RuntimeException e) {
-			conn.close(1003, "bad message");
+			s.closeAfterSending();
 			return;
 		}
 		String type = json.has("t") ? json.get("t").getAsString() : "";
@@ -228,14 +308,14 @@ public final class Relay extends WebSocketServer {
 		try {
 			int protocol = json.get("protocol").getAsInt();
 			if (protocol != PROTOCOL) {
-				sendError(s.conn, protocol > PROTOCOL ? "relay_outdated" : "client_outdated");
+				sendError(s, protocol > PROTOCOL ? "relay_outdated" : "client_outdated");
 				return;
 			}
 			uuid = UUID.fromString(json.get("uuid").getAsString());
 			name = json.get("name").getAsString();
 			if (!name.matches("[A-Za-z0-9_]{1,16}")) throw new IllegalArgumentException("bad name");
 		} catch (RuntimeException e) {
-			sendError(s.conn, "bad_login");
+			sendError(s, "bad_login");
 			return;
 		}
 		if (!verifyAccounts) {
@@ -248,12 +328,12 @@ public final class Relay extends WebSocketServer {
 		http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenComplete((response, error) -> {
 			if (error != null) {
 				log("Could not reach Mojang to verify " + name + ": " + error.getMessage());
-				sendError(s.conn, "auth_unavailable");
+				sendError(s, "auth_unavailable");
 				return;
 			}
 			if (response.statusCode() != 200 || response.body().isBlank()) {
 				log("Rejected " + name + ": Mojang did not confirm the account");
-				sendError(s.conn, "auth_failed");
+				sendError(s, "auth_failed");
 				return;
 			}
 			try {
@@ -261,12 +341,12 @@ public final class Relay extends WebSocketServer {
 				UUID real = parseUndashed(profile.get("id").getAsString());
 				String realName = profile.get("name").getAsString();
 				if (!real.equals(uuid)) {
-					sendError(s.conn, "auth_failed");
+					sendError(s, "auth_failed");
 					return;
 				}
 				admit(s, real, realName);
 			} catch (RuntimeException e) {
-				sendError(s.conn, "auth_failed");
+				sendError(s, "auth_failed");
 			}
 		});
 	}
@@ -278,17 +358,21 @@ public final class Relay extends WebSocketServer {
 			Session old = players.put(uuid, s);
 			if (old != null && old != s) {
 				old.authed = false; // its close mustn't remove the new session
-				sendError(old.conn, "duplicate");
+				sendError(old, "duplicate");
 			}
 			s.uuid = uuid;
 			s.name = name;
 			s.authed = true;
 			online = players.size();
 		}
+		try {
+			s.socket.setSoTimeout(IDLE_TIMEOUT_MS);
+		} catch (IOException ignored) {
+		}
 		JsonObject welcome = new JsonObject();
 		welcome.addProperty("t", "welcome");
 		welcome.addProperty("online", online);
-		s.conn.send(welcome.toString());
+		s.sendText(welcome.toString());
 		log(name + " joined (" + online + " online)");
 	}
 
@@ -301,7 +385,7 @@ public final class Relay extends WebSocketServer {
 				watching.add(UUID.fromString(e.getAsString()));
 			}
 		} catch (RuntimeException e) {
-			s.conn.close(1003, "bad watch list");
+			s.close();
 			return;
 		}
 		synchronized (this) {
@@ -310,11 +394,9 @@ public final class Relay extends WebSocketServer {
 		}
 	}
 
-	@Override
-	public void onMessage(WebSocket conn, ByteBuffer message) {
-		Session s = conn.getAttachment();
-		if (s == null || message.remaining() < 1 || message.remaining() > MAX_POSE_BYTES) return;
-		byte type = message.get(message.position());
+	private void onBinary(Session s, byte[] payload) {
+		if (payload.length < 1 || payload.length > MAX_POSE_BYTES) return;
+		byte type = payload[0];
 		synchronized (this) {
 			if (!s.authed) return;
 			if (type == 1) {
@@ -326,46 +408,47 @@ public final class Relay extends WebSocketServer {
 			} else {
 				return;
 			}
-			byte[] payload = new byte[message.remaining()];
-			message.get(payload);
 			forward(s, payload);
 		}
 	}
 
 	/** Sends {@code [type][sender uuid][rest of payload]} to everyone near the sender. Holds the lock. */
 	private void forward(Session from, byte[] payload) {
-		ByteBuffer out = null;
+		byte[] frame = null;
 		for (UUID id : from.watching) {
 			Session to = players.get(id);
-			if (to == null || to == from || !to.watching.contains(from.uuid) || !to.conn.isOpen()) continue;
-			if (out == null) {
-				out = ByteBuffer.allocate(payload.length + 16);
+			if (to == null || to == from || to.closed || !to.watching.contains(from.uuid)) continue;
+			if (frame == null) {
+				ByteBuffer out = ByteBuffer.allocate(payload.length + 16);
 				out.put(payload[0]);
 				out.putLong(from.uuid.getMostSignificantBits()).putLong(from.uuid.getLeastSignificantBits());
 				out.put(payload, 1, payload.length - 1);
+				frame = Wire.frame(Wire.BINARY, out.array());
 			}
-			to.conn.send(out.duplicate().flip());
+			to.send(frame);
 		}
 	}
 
+	/** Drops connections that never logged in, and keeps idle ones alive through tunnels. */
 	private void housekeeping() {
 		long now = System.currentTimeMillis();
-		for (WebSocket conn : getConnections()) {
-			Session s = conn.getAttachment();
+		byte[] keepalive = Wire.frame(Wire.KEEPALIVE, new byte[0]);
+		for (Session s : sessions) {
+			boolean authed;
 			synchronized (this) {
-				if (s != null && !s.authed && !s.closed && now - s.openedAt > LOGIN_TIMEOUT_MS) conn.close(1008, "login timeout");
+				authed = s.authed;
 			}
+			if (!authed && now - s.openedAt > LOGIN_TIMEOUT_MS) s.close();
+			else s.send(keepalive);
 		}
 	}
 
-	private void sendError(WebSocket conn, String reason) {
+	private void sendError(Session s, String reason) {
 		JsonObject error = new JsonObject();
 		error.addProperty("t", "error");
 		error.addProperty("reason", reason);
-		if (conn.isOpen()) {
-			conn.send(error.toString());
-			conn.close(1008, reason);
-		}
+		s.sendText(error.toString());
+		s.closeAfterSending();
 	}
 
 	/** Mojang's account-check address, as listed by Minecraft's service discovery (falls back to the known one). */

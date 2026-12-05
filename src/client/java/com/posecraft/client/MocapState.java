@@ -17,6 +17,22 @@ public final class MocapState {
 
 	public static boolean isEnabled() { return enabled; }
 
+	/** M mode: the pose shows all the time. Otherwise the camera may run on standby for the perform key. */
+	private static volatile boolean alwaysOn = false;
+	/** The perform key is held. */
+	private static volatile boolean performing = false;
+
+	public static boolean isAlwaysOn() { return alwaysOn; }
+
+	static void setAlwaysOn(boolean value) { alwaysOn = value; }
+
+	public static boolean isPerforming() { return performing; }
+
+	static void setPerforming(boolean value) { performing = value; }
+
+	/** Whether the player model should follow the webcam right now. */
+	public static boolean isShowing() { return enabled && (alwaysOn || performing); }
+
 	static void setEnabled(boolean value) {
 		enabled = value;
 		if (!value) {
@@ -24,6 +40,7 @@ public final class MocapState {
 			preview = null;
 			calibrationStatus = null;
 			trackingHint = null;
+			alwaysOn = false;
 		}
 	}
 

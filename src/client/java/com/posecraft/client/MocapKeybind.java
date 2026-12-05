@@ -12,7 +12,7 @@ import net.minecraft.resources.Identifier;
 /**
  * PoseCraft key bindings: "Toggle Mocap" (default M), "Toggle Camera Preview" (default N)
  * "Recalibrate" (default K)
- * and "Record Tracking Clip" (default J, a debugging aid).
+ * "Record Tracking Clip" (default J, a debugging aid) and "Perform" (hold, default G).
  */
 public final class MocapKeybind {
 	private static final KeyMapping.Category CATEGORY =
@@ -24,6 +24,10 @@ public final class MocapKeybind {
 	private static KeyMapping previewKey;
 	private static KeyMapping calibrateKey;
 	private static KeyMapping recordKey;
+	private static KeyMapping performKey;
+	/** After the perform key is let go, keep the camera warm this long so the next press is instant. */
+	private static final long STANDBY_NANOS = 90_000_000_000L;
+	private static long lastPerformNanos;
 	private static long lastToggleNanos;
 
 	private MocapKeybind() {}
@@ -41,6 +45,8 @@ public final class MocapKeybind {
 		calibrateKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 				"key.posecraft.calibrate", InputConstants.Type.KEYBOARD, InputConstants.KEY_K, CATEGORY));
 
+		performKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+				"key.posecraft.perform", InputConstants.Type.KEYBOARD, InputConstants.KEY_G, CATEGORY));
 		recordKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 				"key.posecraft.record", InputConstants.Type.KEYBOARD, InputConstants.KEY_J, CATEGORY));
 
@@ -54,15 +60,29 @@ public final class MocapKeybind {
 			long now = System.nanoTime();
 			if (now - lastToggleNanos >= DEBOUNCE_NANOS) {
 				lastToggleNanos = now;
-				if (MocapController.isRunning()) {
-					MocapController.stop();
+				if (MocapState.isAlwaysOn()) {
+					MocapController.stop(false);
 					PoseCraft.LOGGER.info("Mocap disabled");
 				} else {
-					MocapController.start();
+					MocapController.start(true); // also upgrades a standby camera to always-on
 					PoseCraft.LOGGER.info("Mocap enable requested");
 				}
 			}
 		}
+
+		// Hold-to-perform: the pose shows only while the key is held. The first press turns the camera
+		// on (it takes a moment); it then stays warm on standby so later presses are instant.
+		boolean perform = performKey.isDown(); // released automatically while a menu is open
+		long now = System.nanoTime();
+		if (perform) {
+			if (!MocapController.isRunning()) MocapController.start(false);
+			lastPerformNanos = now;
+		} else if (MocapController.isRunning() && !MocapState.isAlwaysOn() && now - lastPerformNanos > STANDBY_NANOS
+				&& !MocapController.isBusy()) {
+			MocapController.stop(true);
+			PoseCraft.LOGGER.info("Camera standby timed out");
+		}
+		MocapState.setPerforming(perform);
 
 		boolean calibratePressed = false;
 		while (calibrateKey.consumeClick()) calibratePressed = true;

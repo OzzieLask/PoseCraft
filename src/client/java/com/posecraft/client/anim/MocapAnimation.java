@@ -29,8 +29,21 @@ import org.joml.Vector3f;
  * The legs stay put, as if bending at the hips.
  */
 public final class MocapAnimation implements IAnimation {
-	/** Time constant (seconds) for following the tracked pose. Lower = snappier, higher = smoother. */
-	private static final float FOLLOW_TAU = 0.06f;
+	/**
+	 * Springs that follow the tracked pose: natural frequency (Hz; higher = snappier) and damping
+	 * ratio (below 1 overshoots a little and settles, which gives motion some weight and life).
+	 * The torso is heavier and slower than the limbs; the head is quickest.
+	 */
+	private static final float LIMB_HZ = 3.5f, LIMB_DAMPING = 0.6f;
+	private static final float TORSO_HZ = 2.5f, TORSO_DAMPING = 0.7f;
+	private static final float HEAD_HZ = 4.0f, HEAD_DAMPING = 0.65f;
+	/**
+	 * Exaggeration: how much each part's rotation away from rest is amplified, so body language
+	 * reads from a distance. Small leans and nods are boosted most; arms only a little, and never
+	 * past straight up.
+	 */
+	private static final float TORSO_BOOST = 0.4f, HEAD_BOOST = 0.25f, ARM_BOOST = 0.12f;
+	private static final float TORSO_MAX = (float) Math.toRadians(75), HEAD_MAX = (float) Math.toRadians(85);
 	/** Time constant (seconds) for fading a part between vanilla and mocap. */
 	private static final float FADE_TAU = 0.2f;
 	/** Keep holding a part's last pose this long after the webcam loses it, before fading out. */
@@ -70,12 +83,20 @@ public final class MocapAnimation implements IAnimation {
 	private final Vector3f euler = new Vector3f();
 
 	public MocapAnimation() {
-		for (BodyPart part : BodyPart.values()) state.put(part, new Smoothed());
+		for (BodyPart part : BodyPart.values()) {
+			Smoothed sm = switch (part) {
+				case TORSO -> new Smoothed(TORSO_HZ, TORSO_DAMPING, TORSO_BOOST, TORSO_MAX, false);
+				case HEAD -> new Smoothed(HEAD_HZ, HEAD_DAMPING, HEAD_BOOST, HEAD_MAX, false);
+				case RIGHT_ARM, LEFT_ARM -> new Smoothed(LIMB_HZ, LIMB_DAMPING, ARM_BOOST, (float) Math.PI, true);
+				default -> new Smoothed(LIMB_HZ, LIMB_DAMPING, 0f, (float) Math.PI, true);
+			};
+			state.put(part, sm);
+		}
 	}
 
 	@Override
 	public boolean isActive() {
-		if (MocapState.isEnabled()) return true;
+		if (MocapState.isShowing()) return true;
 		// Keep running briefly after mocap turns off so parts fade back to vanilla.
 		for (Smoothed s : state.values()) if (s.weight > 0.01f) return true;
 		return false;
@@ -87,10 +108,9 @@ public final class MocapAnimation implements IAnimation {
 		long now = System.nanoTime();
 		float dt = Math.min(0.1f, (now - lastNanos) / 1e9f);
 		lastNanos = now;
-		float follow = 1f - (float) Math.exp(-dt / FOLLOW_TAU);
 		float fade = 1f - (float) Math.exp(-dt / FADE_TAU);
 
-		boolean enabled = MocapState.isEnabled();
+		boolean enabled = MocapState.isShowing();
 		PoseFrame frame = MocapState.latest();
 		for (Map.Entry<BodyPart, Smoothed> e : state.entrySet()) {
 			PartPose target = frame.get(e.getKey());
@@ -109,7 +129,7 @@ public final class MocapAnimation implements IAnimation {
 			boolean drive = enabled && s.held != null && now - s.lastSeen < HOLD_NANOS;
 			if (drive) {
 				if (s.weight < 0.01f) s.snapTo(s.held); // first sight: start from the real pose
-				else s.follow(s.held, follow);
+				else s.follow(s.held, dt);
 			}
 			s.weight += ((drive ? 1f : 0f) - s.weight) * fade;
 		}
@@ -157,30 +177,84 @@ public final class MocapAnimation implements IAnimation {
 	/**
 	 * Per-part smoothed pose plus a 0..1 weight for mocap vs vanilla.
 	 *
-	 * <p>Rotations are smoothed whole (a quaternion: direction plus twist), not as separate angles.
-	 * Two angle sets describing nearly the same pose can be far apart (e.g. an arm raised overhead,
-	 * where roll flips by 180°), and smoothing them one by one swings the part the long way round.
-	 * Quaternion slerp always takes the short path.
+	 * <p>Each part follows its target with a damped spring on the whole rotation (a quaternion:
+	 * direction plus twist), not on separate angles: angle sets describing nearly the same pose can
+	 * be far apart (an arm overhead flips roll by 180°), and the spring always takes the short way.
+	 * The spring also smooths the 20 Hz tracking steps and adds a hint of overshoot and settle.
 	 */
 	private static final class Smoothed {
+		private final float stiffness, damping, boost, maxAngle;
+		/** Limbs: exaggeration fades out towards 180° so an arm overhead isn't pushed past it. */
+		private final boolean limb;
 		float bend, weight;
+		private float bendVelocity;
 		/** Minecraft order: Rz(roll) * Ry(yaw) * Rx(pitch). */
 		final Quaternionf rotation = new Quaternionf();
+		/** Angular velocity (rad/s, axis * speed). */
+		private final Vector3f velocity = new Vector3f();
 		private final Quaternionf target = new Quaternionf();
+		private final Quaternionf error = new Quaternionf();
+		private final Quaternionf step = new Quaternionf();
+		private final Vector3f e = new Vector3f();
 		long lastSeen;
 		/** When the part last came into view (0 while hidden). */
 		long visibleSince;
 		PartPose held;
 
-		void snapTo(PartPose p) {
-			bend = p.bend();
-			rotation.rotationZYX(p.roll(), p.yaw(), p.pitch());
+		Smoothed(float hz, float dampingRatio, float boost, float maxAngle, boolean limb) {
+			float w = (float) (2 * Math.PI * hz);
+			this.stiffness = w * w;
+			this.damping = 2 * dampingRatio * w;
+			this.boost = boost;
+			this.maxAngle = maxAngle;
+			this.limb = limb;
 		}
 
-		void follow(PartPose p, float a) {
-			bend += (p.bend() - bend) * a;
+		void snapTo(PartPose p) {
+			bend = p.bend();
+			bendVelocity = 0f;
+			setTarget(p);
+			rotation.set(target);
+			velocity.zero();
+		}
+
+		void follow(PartPose p, float dt) {
+			setTarget(p);
+			// Small fixed steps keep the spring stable at low frame rates.
+			int steps = Math.max(1, (int) Math.ceil(dt / (1f / 120f)));
+			float h = dt / steps;
+			for (int i = 0; i < steps; i++) {
+				// Rotation still to go, as axis * angle (short way round).
+				target.mul(rotation.conjugate(error), error);
+				if (error.w < 0) error.set(-error.x, -error.y, -error.z, -error.w);
+				float angle = 2f * (float) Math.acos(Math.min(1f, error.w));
+				float sin = (float) Math.sqrt(Math.max(0f, 1f - error.w * error.w));
+				if (sin > 1e-5f) e.set(error.x, error.y, error.z).mul(angle / sin);
+				else e.zero();
+				velocity.fma(stiffness * h, e).mul(1f - damping * h);
+				float speed = velocity.length();
+				if (speed > 1e-6f) {
+					rotation.premul(step.fromAxisAngleRad(velocity.x / speed, velocity.y / speed, velocity.z / speed, speed * h));
+					rotation.normalize();
+				}
+				bendVelocity += (stiffness * (p.bend() - bend) - damping * bendVelocity) * h;
+				bend += bendVelocity * h;
+			}
+			bend = Math.max(0f, bend); // an overshooting elbow mustn't fold backwards
+		}
+
+		/** Target rotation for a tracked pose, with exaggeration applied. */
+		private void setTarget(PartPose p) {
 			target.rotationZYX(p.roll(), p.yaw(), p.pitch());
-			rotation.slerp(target, a).normalize();
+			if (boost <= 0f) return;
+			if (target.w < 0) target.set(-target.x, -target.y, -target.z, -target.w);
+			float angle = 2f * (float) Math.acos(Math.min(1f, target.w));
+			float sin = (float) Math.sqrt(Math.max(0f, 1f - target.w * target.w));
+			if (sin < 1e-5f) return;
+			float scaled = limb
+					? angle * (1f + boost * (1f - angle / (float) Math.PI))
+					: Math.min(maxAngle, angle * (1f + boost));
+			target.fromAxisAngleRad(target.x / sin, target.y / sin, target.z / sin, Math.max(angle, scaled));
 		}
 	}
 }

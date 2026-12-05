@@ -27,6 +27,7 @@
 	"posecraft.calibrate.done": "PoseCraft calibrated!",
 	"posecraft.calibrate.partial": "PoseCraft calibrated (arms not fully measured - press %s to retry)",
 	"posecraft.calibrate.timeout": "Calibration skipped - press %s to try again",
+	"key.posecraft.perform": "Perform (hold)",
 	"key.posecraft.record": "Record Tracking Clip (debug)",
 	"posecraft.record.start": "PoseCraft: recording tracking clip... (press again to stop, max 30 s)",
 	"posecraft.record.stop": "PoseCraft: saved %s frames to posecraft-recordings/%s",

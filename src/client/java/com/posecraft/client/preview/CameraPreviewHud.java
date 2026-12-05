@@ -81,7 +81,7 @@ public final class CameraPreviewHud implements HudElement {
 		}
 
 		// Framing tip during normal use (small, near the top of the screen).
-		String tip = calibration == null ? MocapState.trackingHint() : null;
+		String tip = calibration == null && MocapState.isShowing() ? MocapState.trackingHint() : null;
 		if (tip != null) {
 			Component text = Component.translatable(tip);
 			int w = mc.font.width(text);

@@ -41,9 +41,18 @@ public final class MocapController {
 		return w != null && w.running;
 	}
 
-	/** Call on the render thread. */
-	public static void start() {
-		if (isRunning()) return;
+	/**
+	 * Turns the webcam on. {@code alwaysOn}: the pose shows all the time (M key); otherwise the
+	 * camera runs on standby and the pose shows only while the perform key is held. Render thread.
+	 */
+	public static void start(boolean alwaysOn) {
+		if (isRunning()) {
+			if (alwaysOn && !MocapState.isAlwaysOn()) {
+				MocapState.setAlwaysOn(true);
+				notifyPlayer("posecraft.mocap.on");
+			}
+			return;
+		}
 		if (!WebcamCapture.initSubsystem()) {
 			notifyPlayer("posecraft.error.camera_init");
 			return;
@@ -59,19 +68,21 @@ public final class MocapController {
 		Worker w = new Worker(camera);
 		worker = w;
 		MocapState.setEnabled(true);
-		notifyPlayer("posecraft.mocap.on");
+		MocapState.setAlwaysOn(alwaysOn);
+		if (alwaysOn) notifyPlayer("posecraft.mocap.on");
 		Thread thread = new Thread(w, "PoseCraft-Tracker");
 		thread.setDaemon(true);
 		thread.start();
 	}
 
-	/** Call on the render thread. */
-	public static void stop() {
+	/** Turns the webcam off. {@code quiet}: no message (standby timing out). Render thread. */
+	public static void stop(boolean quiet) {
 		Worker w = worker;
 		if (w != null) w.running = false;
 		worker = null;
+		boolean wasShowing = MocapState.isAlwaysOn();
 		MocapState.setEnabled(false);
-		notifyPlayer("posecraft.mocap.off");
+		if (!quiet && wasShowing) notifyPlayer("posecraft.mocap.off");
 	}
 
 	private static void notifyPlayer(String key, Object... args) {
@@ -81,16 +92,22 @@ public final class MocapController {
 		});
 	}
 
+	/** True while calibrating or recording, when the camera must not be put away. */
+	public static boolean isBusy() {
+		Worker w = worker;
+		return w != null && (w.calibrator != null || w.recorder != null || w.calibrationRequested || w.recordToggleRequested);
+	}
+
 	/** Starts a T-pose calibration (turning mocap on first if needed). Call on the render thread. */
 	public static void recalibrate() {
-		if (!isRunning()) start();
+		start(true);
 		Worker w = worker;
 		if (w != null) w.calibrationRequested = true;
 	}
 
 	/** Starts or stops recording a tracking clip (turning mocap on first if needed). Render thread. */
 	public static void toggleRecording() {
-		if (!isRunning()) start();
+		if (!isRunning()) start(false); // record without changing what the player sees
 		Worker w = worker;
 		if (w != null) w.recordToggleRequested = true;
 	}
@@ -128,8 +145,8 @@ public final class MocapController {
 		volatile boolean running = true;
 		volatile boolean calibrationRequested;
 		volatile boolean recordToggleRequested;
-		private TrackingRecorder recorder;
-		private Calibrator calibrator;
+		private volatile TrackingRecorder recorder;
+		private volatile Calibrator calibrator;
 		private PoseSolver solver;
 
 		Worker(WebcamCapture.CameraInfo cameraInfo) {

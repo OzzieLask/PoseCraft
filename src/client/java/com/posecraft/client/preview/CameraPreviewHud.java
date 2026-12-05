@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import com.posecraft.PoseCraft;
 import com.posecraft.client.MocapKeybind;
 import com.posecraft.client.MocapState;
+import com.posecraft.client.PoseCraftConfig;
 import com.posecraft.client.tracking.PoseResult;
 import java.util.Locale;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElement;
@@ -18,7 +19,8 @@ import net.minecraft.resources.Identifier;
 
 /**
  * Debug overlay in the top-right corner: the webcam image (mirrored, like a selfie view) with the
- * tracked skeleton drawn on top. Green = landmark counted as visible, red = not visible.
+ * tracked skeleton drawn on top, or (skeleton-only style) the skeleton on a dark panel without the
+ * picture. Green = landmark counted as visible, red = not visible.
  */
 public final class CameraPreviewHud implements HudElement {
 	private static final Identifier ELEMENT_ID = Identifier.fromNamespaceAndPath(PoseCraft.MOD_ID, "camera_preview");
@@ -101,9 +103,11 @@ public final class CameraPreviewHud implements HudElement {
 			return;
 		}
 
-		upload(frame);
-		g.blit(RenderPipelines.GUI_TEXTURED, TEXTURE_ID, x0, y0, 0f, 0f, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-				PreviewFrame.WIDTH, PreviewFrame.HEIGHT, PreviewFrame.WIDTH, PreviewFrame.HEIGHT);
+		if (PoseCraftConfig.get().previewStyle == PoseCraftConfig.PreviewStyle.CAMERA) {
+			upload(frame);
+			g.blit(RenderPipelines.GUI_TEXTURED, TEXTURE_ID, x0, y0, 0f, 0f, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+					PreviewFrame.WIDTH, PreviewFrame.HEIGHT, PreviewFrame.WIDTH, PreviewFrame.HEIGHT);
+		}
 
 		if (frame.person() && frame.lmX() != null) {
 			for (int[] bone : BONES) {

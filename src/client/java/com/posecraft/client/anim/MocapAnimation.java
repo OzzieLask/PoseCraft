@@ -1,5 +1,6 @@
 package com.posecraft.client.anim;
 
+import com.posecraft.client.PoseCraftConfig;
 import com.posecraft.client.MocapState;
 import com.posecraft.pose.PoseFrame;
 import com.posecraft.pose.PoseFrame.BodyPart;
@@ -220,8 +221,12 @@ public final class MocapAnimation implements IAnimation {
 
 		void follow(PartPose p, float dt) {
 			setTarget(p);
+			// The smoothness setting scales the spring's speed: stiffness by s², damping by s, so the
+			// amount of overshoot stays the same.
+			float s = PoseCraftConfig.get().springScale();
+			float stiffness = this.stiffness * s * s, damping = this.damping * s;
 			// Small fixed steps keep the spring stable at low frame rates.
-			int steps = Math.max(1, (int) Math.ceil(dt / (1f / 120f)));
+			int steps = Math.max(1, (int) Math.ceil(dt * s / (1f / 120f)));
 			float h = dt / steps;
 			for (int i = 0; i < steps; i++) {
 				// Rotation still to go, as axis * angle (short way round).
@@ -246,6 +251,7 @@ public final class MocapAnimation implements IAnimation {
 		/** Target rotation for a tracked pose, with exaggeration applied. */
 		private void setTarget(PartPose p) {
 			target.rotationZYX(p.roll(), p.yaw(), p.pitch());
+			float boost = this.boost * PoseCraftConfig.get().exaggeration;
 			if (boost <= 0f) return;
 			if (target.w < 0) target.set(-target.x, -target.y, -target.z, -target.w);
 			float angle = 2f * (float) Math.acos(Math.min(1f, target.w));

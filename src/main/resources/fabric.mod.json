@@ -11,6 +11,9 @@
 	"entrypoints": {
 		"client": [
 			"com.posecraft.client.PoseCraftClient"
+		],
+		"modmenu": [
+			"com.posecraft.client.PoseCraftModMenu"
 		]
 	},
 	"depends": {

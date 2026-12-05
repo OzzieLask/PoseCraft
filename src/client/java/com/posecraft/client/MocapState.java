@@ -53,6 +53,8 @@ public final class MocapState {
 	/** Flips the camera preview on/off and returns the new state. */
 	static boolean togglePreview() { return previewEnabled = !previewEnabled; }
 
+	public static void setPreviewEnabled(boolean value) { previewEnabled = value; }
+
 	public static PreviewFrame preview() { return preview; }
 
 	public static void publishPreview(PreviewFrame frame) { preview = frame; }

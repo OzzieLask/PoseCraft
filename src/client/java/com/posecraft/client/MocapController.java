@@ -62,7 +62,9 @@ public final class MocapController {
 			notifyPlayer("posecraft.error.no_camera");
 			return;
 		}
-		WebcamCapture.CameraInfo camera = cameras.getFirst();
+		String wanted = PoseCraftConfig.get().camera;
+		WebcamCapture.CameraInfo camera = cameras.stream()
+				.filter(c -> c.name().equals(wanted)).findFirst().orElse(cameras.getFirst());
 		PoseCraft.LOGGER.info("Cameras found: {}. Using '{}'", cameras, camera.name());
 
 		Worker w = new Worker(camera);
@@ -83,6 +85,14 @@ public final class MocapController {
 		boolean wasShowing = MocapState.isAlwaysOn();
 		MocapState.setEnabled(false);
 		if (!quiet && wasShowing) notifyPlayer("posecraft.mocap.off");
+	}
+
+	/** Reopens the webcam after the camera setting changed, keeping the current mode. Render thread. */
+	public static void restartCamera() {
+		if (!isRunning()) return;
+		boolean alwaysOn = MocapState.isAlwaysOn();
+		stop(true);
+		start(alwaysOn);
 	}
 
 	private static void notifyPlayer(String key, Object... args) {
@@ -228,7 +238,7 @@ public final class MocapController {
 				tipCandidate = tip;
 				tipSince = now;
 			} else if (now - tipSince >= TIP_SETTLE_NANOS) {
-				MocapState.setTrackingHint(calibrator != null ? null : tip);
+				MocapState.setTrackingHint(calibrator != null || !PoseCraftConfig.get().framingHints ? null : tip);
 			}
 		}
 
@@ -261,6 +271,7 @@ public final class MocapController {
 				long inferNs = 0;
 				PoseFrame lastPose = null;
 				boolean warnedPending = false;
+				boolean wasMirrored = false;
 
 				while (running) {
 					WebcamCapture.Permission permission = camera.permission();
@@ -294,7 +305,12 @@ public final class MocapController {
 					PoseResult smoothed = null;
 					if (result != null) {
 						poses++;
-						smoothed = smoother.smooth(result, now);
+						boolean mirror = PoseCraftConfig.get().mirror;
+						if (mirror != wasMirrored) {
+							smoother.reset(); // the sides swapped: don't blend across the switch
+							wasMirrored = mirror;
+						}
+						smoothed = smoother.smooth(mirror ? result.mirrored(frame.width()) : result, now);
 						lastPose = solver.solve(smoothed, now);
 						MocapState.publish(lastPose);
 						for (int i = 0; i < seen.length; i++) seen[i] = solver.seen(i);

@@ -45,6 +45,11 @@ dependencies {
 	implementation "maven.modrinth:bendable-cuboids:${project.bendable_cuboids_version}"
 	include "maven.modrinth:bendable-cuboids:${project.bendable_cuboids_version}"
 
+	// Mod Menu (optional): adds a "Config" button for PoseCraft. Compile against it, and load it in
+	// the dev client for testing, but don't bundle it.
+	compileOnly "maven.modrinth:modmenu:${project.modmenu_version}"
+	localRuntime "maven.modrinth:modmenu:${project.modmenu_version}"
+
 	// Pose-model inference (BlazePose ONNX). Bundled inside the mod jar so it works offline.
 	implementation "com.microsoft.onnxruntime:onnxruntime:${project.onnxruntime_version}"
 	include "com.microsoft.onnxruntime:onnxruntime:${project.onnxruntime_version}"

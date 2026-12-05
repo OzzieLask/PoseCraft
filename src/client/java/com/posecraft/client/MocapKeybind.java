@@ -2,6 +2,8 @@ package com.posecraft.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.posecraft.PoseCraft;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
@@ -12,7 +14,8 @@ import net.minecraft.resources.Identifier;
 /**
  * PoseCraft key bindings: "Toggle Mocap" (default M), "Toggle Camera Preview" (default N)
  * "Recalibrate" (default K)
- * "Record Tracking Clip" (default J, a debugging aid) and "Perform" (hold, default G).
+ * "Record Tracking Clip" (default J, a debugging aid), "Perform" (hold or tap, default G) and
+ * "Open Settings" (unbound). Also registers the {@code /posecraft} command.
  */
 public final class MocapKeybind {
 	private static final KeyMapping.Category CATEGORY =
@@ -25,6 +28,8 @@ public final class MocapKeybind {
 	private static KeyMapping calibrateKey;
 	private static KeyMapping recordKey;
 	private static KeyMapping performKey;
+	private static KeyMapping settingsKey;
+	private static volatile boolean openSettingsNextTick;
 	/** After the perform key is let go, keep the camera warm this long so the next press is instant. */
 	private static final long STANDBY_NANOS = 90_000_000_000L;
 	private static long lastPerformNanos;
@@ -50,7 +55,18 @@ public final class MocapKeybind {
 		recordKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 				"key.posecraft.record", InputConstants.Type.KEYBOARD, InputConstants.KEY_J, CATEGORY));
 
+		settingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+				"key.posecraft.settings", InputConstants.Type.KEYBOARD, InputConstants.UNKNOWN.getValue(), CATEGORY));
+
 		ClientTickEvents.END_CLIENT_TICK.register(MocapKeybind::onTick);
+
+		// "/posecraft" opens the settings. The chat screen closes after the command runs, so the
+		// settings screen opens on the next tick instead of being closed straight away.
+		ClientCommandRegistrationCallback.EVENT.register((dispatcher, context) ->
+				dispatcher.register(ClientCommands.literal("posecraft").executes(ctx -> {
+					openSettingsNextTick = true;
+					return 1;
+				})));
 	}
 
 	private static void onTick(Minecraft client) {
@@ -70,9 +86,17 @@ public final class MocapKeybind {
 			}
 		}
 
-		// Hold-to-perform: the pose shows only while the key is held. The first press turns the camera
-		// on (it takes a moment); it then stays warm on standby so later presses are instant.
-		boolean perform = performKey.isDown(); // released automatically while a menu is open
+		// Perform: the pose shows only while the key is held (or, in toggle mode, between two taps).
+		// The first press turns the camera on (it takes a moment); it then stays warm on standby so
+		// later presses are instant.
+		boolean performTapped = false;
+		while (performKey.consumeClick()) performTapped = true;
+		boolean perform;
+		if (PoseCraftConfig.get().performMode == PoseCraftConfig.PerformMode.TOGGLE) {
+			perform = MocapState.isPerforming() ^ performTapped;
+		} else {
+			perform = performKey.isDown(); // released automatically while a menu is open
+		}
 		long now = System.nanoTime();
 		if (perform) {
 			if (!MocapController.isRunning()) MocapController.start(false);
@@ -82,7 +106,15 @@ public final class MocapKeybind {
 			MocapController.stop(true);
 			PoseCraft.LOGGER.info("Camera standby timed out");
 		}
-		MocapState.setPerforming(perform);
+		// A toggled-on performance ends if the camera stops (M turned off, camera error).
+		MocapState.setPerforming(perform && MocapController.isRunning());
+
+		boolean settingsPressed = false;
+		while (settingsKey.consumeClick()) settingsPressed = true;
+		if (settingsPressed || openSettingsNextTick) {
+			openSettingsNextTick = false;
+			client.setScreenAndShow(new PoseCraftSettingsScreen(client.gui.screen()));
+		}
 
 		boolean calibratePressed = false;
 		while (calibrateKey.consumeClick()) calibratePressed = true;

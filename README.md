@@ -2,7 +2,7 @@
 Changing Minecraft user interaction forever...
 A client-side Fabric mod for Minecraft 26.3 that turns your webcam into body language: your arms, head and torso drive your player model in real time.
 
-Status: early development (v0.1). Client-only for now; other players don't see your pose yet. <-- GOAL
+Status: early development (v0.1). Multiplayer poses work through the PoseCraft relay (demo).
 
 ## How it works
 
@@ -19,6 +19,27 @@ Status: early development (v0.1). Client-only for now; other players don't see y
 | N | Toggle camera preview |
 | K | Recalibrate (T-pose) |
 | J | Record a tracking clip for debugging (saved to `posecraft-recordings/`) |
+| G | Perform: hold (or tap, in settings) to show your pose |
+
+Settings: type `/posecraft`, use the Mod Menu "Config" button, or bind "Open PoseCraft Settings".
+
+## Multiplayer
+
+Other PoseCraft players near you see your poses on **any server**, with nothing installed on the server. Poses travel through the PoseCraft relay, a small standalone program (`relay/`). Only joint angles are sent (about 27 bytes, 20 times a second), never camera images. The relay checks each player's Minecraft account with Mojang, and only passes poses between players who can see each other.
+
+PoseCraft is in demo: the default relay runs on the developer's PC, so it isn't always online. When it's offline, the mod says so in chat and everything else keeps working.
+
+### Hosting a relay
+
+```
+./gradlew :relay:jar
+```
+
+Copy `relay/build/libs/posecraft-relay.jar` and `relay/start-relay.bat` to the host machine (Java 21+) and run the .bat. It listens on port 25580. To let others reach it without sharing your home IP, use a tunnel such as [playit.gg](https://playit.gg). Players enter the address under Settings → Multiplayer → Relay Address.
+
+### Testing on one machine
+
+Run the relay with `--offline` (skips account checks, for dev accounts only), then `./gradlew runClient` and `./gradlew runClient2` (a second window named "Friend"). Open a world to LAN in one and join it from the other.
 
 ## Building
 

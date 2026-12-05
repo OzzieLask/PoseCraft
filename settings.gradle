@@ -11,3 +11,6 @@ pluginManagement {
 
 // Should match your modid
 rootProject.name = 'posecraft'
+
+// The pose relay: a small standalone server (not a Minecraft mod) that passes poses between players.
+include 'relay'

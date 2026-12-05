@@ -1,7 +1,6 @@
 package com.posecraft.client.anim;
 
 import com.posecraft.client.PoseCraftConfig;
-import com.posecraft.client.MocapState;
 import com.posecraft.pose.PoseFrame;
 import com.posecraft.pose.PoseFrame.BodyPart;
 import com.posecraft.pose.PoseFrame.PartPose;
@@ -14,7 +13,8 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Player Animation Library layer that poses the local player's model from the webcam.
+ * Player Animation Library layer that poses a player's model from mocap: your own model from your
+ * webcam, or another player's from the poses they share through the relay (see {@link PoseSource}).
  *
  * <p>PAL fills each bone with the vanilla pose before asking this layer, so a part we leave alone
  * keeps its normal animation. Each part has a blend weight that fades in while the webcam can see
@@ -73,6 +73,7 @@ public final class MocapAnimation implements IAnimation {
 			"right_leg", BodyPart.RIGHT_LEG,
 			"left_leg", BodyPart.LEFT_LEG);
 
+	private final PoseSource source;
 	private final EnumMap<BodyPart, Smoothed> state = new EnumMap<>(BodyPart.class);
 	private long lastNanos = System.nanoTime();
 	/** This frame's upper-body rotation around the waist (identity when the torso isn't tracked). */
@@ -83,7 +84,8 @@ public final class MocapAnimation implements IAnimation {
 	private final Vector3f v = new Vector3f();
 	private final Vector3f euler = new Vector3f();
 
-	public MocapAnimation() {
+	public MocapAnimation(PoseSource source) {
+		this.source = source;
 		for (BodyPart part : BodyPart.values()) {
 			Smoothed sm = switch (part) {
 				case TORSO -> new Smoothed(TORSO_HZ, TORSO_DAMPING, TORSO_BOOST, TORSO_MAX, false);
@@ -97,7 +99,7 @@ public final class MocapAnimation implements IAnimation {
 
 	@Override
 	public boolean isActive() {
-		if (MocapState.isShowing()) return true;
+		if (source.showing()) return true;
 		// Keep running briefly after mocap turns off so parts fade back to vanilla.
 		for (Smoothed s : state.values()) if (s.weight > 0.01f) return true;
 		return false;
@@ -111,11 +113,13 @@ public final class MocapAnimation implements IAnimation {
 		lastNanos = now;
 		float fade = 1f - (float) Math.exp(-dt / FADE_TAU);
 
-		boolean enabled = MocapState.isShowing();
-		PoseFrame frame = MocapState.latest();
+		boolean enabled = source.showing();
+		PoseFrame frame = source.latest();
+		float exaggeration = source.exaggeration();
 		for (Map.Entry<BodyPart, Smoothed> e : state.entrySet()) {
 			PartPose target = frame.get(e.getKey());
 			Smoothed s = e.getValue();
+			s.exaggeration = exaggeration;
 			boolean leg = e.getKey() == BodyPart.RIGHT_LEG || e.getKey() == BodyPart.LEFT_LEG;
 			if (enabled && target.visible()) {
 				if (s.visibleSince == 0L) s.visibleSince = now;
@@ -188,6 +192,8 @@ public final class MocapAnimation implements IAnimation {
 		/** Limbs: exaggeration fades out towards 180° so an arm overhead isn't pushed past it. */
 		private final boolean limb;
 		float bend, weight;
+		/** The performer's exaggeration setting (multiplies {@link #boost}). */
+		float exaggeration = 1f;
 		private float bendVelocity;
 		/** Minecraft order: Rz(roll) * Ry(yaw) * Rx(pitch). */
 		final Quaternionf rotation = new Quaternionf();
@@ -251,7 +257,7 @@ public final class MocapAnimation implements IAnimation {
 		/** Target rotation for a tracked pose, with exaggeration applied. */
 		private void setTarget(PartPose p) {
 			target.rotationZYX(p.roll(), p.yaw(), p.pitch());
-			float boost = this.boost * PoseCraftConfig.get().exaggeration;
+			float boost = this.boost * exaggeration;
 			if (boost <= 0f) return;
 			if (target.w < 0) target.set(-target.x, -target.y, -target.z, -target.w);
 			float angle = 2f * (float) Math.acos(Math.min(1f, target.w));

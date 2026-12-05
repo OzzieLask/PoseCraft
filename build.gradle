@@ -23,6 +23,16 @@ repositories {
 loom {
 	splitEnvironmentSourceSets()
 
+	// A second game window for testing multiplayer poses on one machine: `./gradlew runClient2`.
+	runs {
+		client2 {
+			client()
+			configName = "Minecraft Client 2"
+			runDir "run2"
+			programArgs "--username", "Friend"
+		}
+	}
+
 	mods {
 		"posecraft" {
 			sourceSet sourceSets.main

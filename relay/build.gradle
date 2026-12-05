@@ -1,0 +1,30 @@
+// PoseCraft relay: a standalone program (not a Minecraft mod) that forwards poses between players.
+// Build with `./gradlew :relay:jar`; the runnable jar lands in relay/build/libs/posecraft-relay.jar.
+plugins {
+	id 'java'
+}
+
+repositories {
+	mavenCentral()
+}
+
+dependencies {
+	implementation 'org.java-websocket:Java-WebSocket:1.6.0'
+	implementation 'com.google.code.gson:gson:2.11.0'
+	runtimeOnly 'org.slf4j:slf4j-nop:2.0.16' // silence the WebSocket library's own logging
+}
+
+tasks.withType(JavaCompile).configureEach {
+	// Java 21 bytecode, so the relay runs on whatever recent Java the hosting PC already has.
+	options.release = 21
+	options.encoding = 'UTF-8'
+}
+
+jar {
+	archiveFileName = 'posecraft-relay.jar'
+	manifest { attributes 'Main-Class': 'com.posecraft.relay.Relay' }
+	// One self-contained jar: copy the libraries in.
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+	from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+	exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/versions/9/module-info.class', 'module-info.class'
+}

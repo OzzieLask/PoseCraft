@@ -1,0 +1,23 @@
+{
+	"schemaVersion": 1,
+	"id": "posecraft",
+	"version": "${version}",
+	"name": "PoseCraft",
+	"description": "Drive your player model with your webcam: real-time motion-capture emotes.",
+	"authors": [],
+	"license": "All-Rights-Reserved",
+	"icon": "assets/posecraft/icon.png",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"com.posecraft.client.PoseCraftClient"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*",
+		"player_animation_library": ">=1.2.10"
+	}
+}

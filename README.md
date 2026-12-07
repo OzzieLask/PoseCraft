@@ -2,7 +2,7 @@
 Changing Minecraft user interaction forever...
 A client-side Fabric mod for Minecraft 26.3 that turns your webcam into body language: your arms, head and torso drive your player model in real time.
 
-Status: early development (v0.1). Multiplayer poses work through the PoseCraft relay (demo).
+Status: early development (v0.1). Multiplayer poses work through the PoseCraft relay (demo). *This is a clone of an older repository
 
 ## How it works
 

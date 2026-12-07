@@ -28,6 +28,10 @@ import org.joml.Vector3f;
  * head and arm pivots are moved to where that rotation carries them, and the head and arm rotations
  * (which the solver measures relative to the torso) are composed on top of the torso's rotation.
  * The legs stay put, as if bending at the hips.
+ *
+ * <p><b>Turning and jumping.</b> PAL's "body" bone moves the whole model. Turning rotates it around
+ * the waist and jumping lifts it; the player's real position and facing never change, so this is
+ * purely visual and works on any server.
  */
 public final class MocapAnimation implements IAnimation {
 	/**
@@ -56,6 +60,12 @@ public final class MocapAnimation implements IAnimation {
 	 * after a moment and stay.
 	 */
 	private static final long LEG_SETTLE_NANOS = 500_000_000L;
+	/** Whole-body turn: as heavy as the torso, boosted a little, never past ~100°. */
+	private static final float TURN_HZ = 2.5f, TURN_DAMPING = 0.7f, TURN_BOOST = 0.3f, TURN_MAX = 1.75f;
+	/** Jumps: a quick, slightly bouncy spring so landings have some give. */
+	private static final float JUMP_HZ = 6f, JUMP_DAMPING = 0.5f, JUMP_BOOST = 0.3f;
+	/** Model pixels per real metre (a 1.8 m person is a 32 px tall model), and the highest jump. */
+	private static final float PX_PER_METRE = 17f, JUMP_MAX_PX = 16f;
 
 	/** Model-space pivot points (pixels, y down) of the vanilla player parts. */
 	private static final Vector3f WAIST = new Vector3f(0, 12, 0);
@@ -78,6 +88,11 @@ public final class MocapAnimation implements IAnimation {
 	private long lastNanos = System.nanoTime();
 	/** This frame's upper-body rotation around the waist (identity when the torso isn't tracked). */
 	private final Quaternionf torso = new Quaternionf();
+	/** Whole-body turn (radians) and lift (model pixels), with their own mocap/vanilla weight. */
+	private final Spring turn = new Spring(TURN_HZ, TURN_DAMPING), lift = new Spring(JUMP_HZ, JUMP_DAMPING);
+	private float rootWeight;
+	private long rootSeen;
+	private PoseFrame.Root heldRoot;
 
 	// Scratch objects (render thread only).
 	private final Quaternionf q = new Quaternionf();
@@ -102,7 +117,7 @@ public final class MocapAnimation implements IAnimation {
 		if (source.showing()) return true;
 		// Keep running briefly after mocap turns off so parts fade back to vanilla.
 		for (Smoothed s : state.values()) if (s.weight > 0.01f) return true;
-		return false;
+		return rootWeight > 0.01f;
 	}
 
 	/** Called once per rendered frame: advance smoothing towards the latest tracked pose. */
@@ -140,6 +155,25 @@ public final class MocapAnimation implements IAnimation {
 		}
 		Smoothed t = state.get(BodyPart.TORSO);
 		torso.identity().slerp(t.rotation, t.weight);
+
+		PoseFrame.Root root = frame.root();
+		if (enabled && root.visible()) {
+			rootSeen = now;
+			heldRoot = root;
+		}
+		boolean driveRoot = enabled && heldRoot != null && now - rootSeen < HOLD_NANOS;
+		if (driveRoot) {
+			float yaw = Math.max(-TURN_MAX, Math.min(TURN_MAX, heldRoot.yaw() * (1f + TURN_BOOST * exaggeration)));
+			float up = Math.min(JUMP_MAX_PX, heldRoot.lift() * PX_PER_METRE * (1f + JUMP_BOOST * exaggeration));
+			if (rootWeight < 0.01f) {
+				turn.snapTo(yaw);
+				lift.snapTo(up);
+			} else {
+				turn.follow(yaw, dt);
+				lift.follow(up, dt);
+			}
+		}
+		rootWeight += ((driveRoot ? 1f : 0f) - rootWeight) * fade;
 	}
 
 	// PlayerAnimBone.bend is deprecated in PAL, but it is exactly what Bendable Cuboids reads to bend
@@ -148,6 +182,14 @@ public final class MocapAnimation implements IAnimation {
 	@Override
 	public void get3DTransform(PlayerAnimBone bone) {
 		String name = bone.getName();
+		if (name.equals("body")) {
+			// PAL flips this bone's yaw on the way to the model, which cancels its flipped axes: the
+			// yaw goes in with the same sign as the torso's. Positions are y-up model pixels.
+			if (rootWeight < 0.001f) return;
+			bone.rotation.y += turn.value * rootWeight;
+			bone.position.y += Math.max(0f, lift.value) * rootWeight; // a bouncy landing mustn't sink
+			return;
+		}
 		BodyPart part = BONES.get(name);
 		if (part == null) return;
 		Smoothed s = state.get(part);
@@ -177,6 +219,35 @@ public final class MocapAnimation implements IAnimation {
 		// elbows fold forwards, so arm bends go in negative (confirmed in-game).
 		float bend = part == BodyPart.RIGHT_ARM || part == BodyPart.LEFT_ARM ? -s.bend : s.bend;
 		bone.bend += (bend - bone.bend) * s.weight;
+	}
+
+	/** A damped spring on one number (whole-body turn or lift), sped up by the smoothness setting. */
+	private static final class Spring {
+		private final float stiffness, damping;
+		float value;
+		private float velocity;
+
+		Spring(float hz, float dampingRatio) {
+			float w = (float) (2 * Math.PI * hz);
+			this.stiffness = w * w;
+			this.damping = 2 * dampingRatio * w;
+		}
+
+		void snapTo(float target) {
+			value = target;
+			velocity = 0f;
+		}
+
+		void follow(float target, float dt) {
+			float s = PoseCraftConfig.get().springScale();
+			float k = stiffness * s * s, c = damping * s;
+			int steps = Math.max(1, (int) Math.ceil(dt * s / (1f / 120f)));
+			float h = dt / steps;
+			for (int i = 0; i < steps; i++) {
+				velocity += (k * (target - value) - c * velocity) * h;
+				value += velocity * h;
+			}
+		}
 	}
 
 	/**

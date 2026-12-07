@@ -9,7 +9,9 @@ import java.util.EnumMap;
 /**
  * Packs a {@link PoseFrame} into a few dozen bytes for the relay:
  * {@code [format][exaggeration %][visible-parts mask]} then, per visible part, pitch, yaw, roll
- * and bend as 16-bit fractions of a half turn (about 0.005° resolution).
+ * and bend as 16-bit fractions of a half turn (about 0.005° resolution). When the whole body is
+ * tracked, its turn (same angle format) and lift (millimetres) follow. Older versions stop reading
+ * after the parts, so they simply ignore those.
  */
 public final class PoseCodec {
 	private static final byte FORMAT = 1;
@@ -32,6 +34,11 @@ public final class PoseCodec {
 			if (!p.visible()) continue;
 			out.putShort(angle(p.pitch())).putShort(angle(p.yaw())).putShort(angle(p.roll())).putShort(angle(p.bend()));
 		}
+		PoseFrame.Root root = frame.root();
+		if (root.visible()) {
+			out.putShort(angle(root.yaw()));
+			out.putShort((short) Math.round(Math.max(0f, Math.min(5f, root.lift())) * 1000f));
+		}
 	}
 
 	/** Reads a pose; null if the data is malformed or from an unknown format. */
@@ -47,7 +54,13 @@ public final class PoseCodec {
 				float bend = Math.max(0f, in.getShort() / SCALE);
 				parts.put(PARTS[i], new PartPose(pitch, yaw, roll, bend, true));
 			}
-			return new Decoded(new PoseFrame(System.nanoTime(), parts), exaggeration);
+			PoseFrame.Root root = PoseFrame.Root.HIDDEN;
+			if (in.remaining() >= 4) {
+				float yaw = in.getShort() / SCALE;
+				float lift = Math.max(0f, Math.min(5f, in.getShort() / 1000f));
+				root = new PoseFrame.Root(yaw, lift, true);
+			}
+			return new Decoded(new PoseFrame(System.nanoTime(), parts, root), exaggeration);
 		} catch (RuntimeException e) { // BufferUnderflowException etc.
 			return null;
 		}

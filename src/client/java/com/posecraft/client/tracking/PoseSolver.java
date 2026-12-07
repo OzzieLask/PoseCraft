@@ -46,6 +46,27 @@ public final class PoseSolver {
 	private static final float TORSO_DEAD_ZONE = 0.07f;
 	/** Elbow bend (radians) below which the bend direction is ignored, and the extra bend to fully trust it. */
 	private static final float TWIST_MIN_BEND = 0.2f, TWIST_FULL_BEND = 0.4f;
+	/** Whole-body turn limit (radians, ~95°): past side-on the tracker mixes up left and right. */
+	private static final float BODY_YAW = 1.65f;
+	/** Hip turns smaller than this (radians, ~6°) count as facing forwards. */
+	private static final float BODY_YAW_DEAD_ZONE = 0.1f;
+	/**
+	 * Hips out of view (sitting at a desk): shoulder turns up to this much (radians, ~29°) stay a twist
+	 * of the torso; anything beyond turns the whole body, as when swivelling a chair.
+	 */
+	private static final float SEATED_TWIST = 0.5f;
+	/**
+	 * Jumping. Each of hips and ankles tracks its "ground" height on screen: it follows quickly when
+	 * the point drops and slowly (RISE_TAU seconds) when it rises, so a jump stands out while
+	 * stepping back or the camera drifting fades away. The body only lifts when hips and both ankles
+	 * all rise (standing up from a chair or lifting one foot doesn't count).
+	 */
+	private static final float GROUND_FALL_TAU = 0.15f, GROUND_RISE_TAU = 2.0f;
+	/** Rises smaller than this (metres) are tracking noise; lifts are capped at JUMP_MAX. */
+	private static final float JUMP_DEAD_ZONE = 0.03f, JUMP_MAX = 0.8f;
+	/** Ground heights (image y, pixels) of the hip midpoint and the left and right ankles; null = not tracking. */
+	private float[] ground;
+	private long lastNanos;
 
 	/**
 	 * Bones used to estimate {@link #metresPerPixel}: pairs of landmarks. Torso and head only: an arm
@@ -90,15 +111,19 @@ public final class PoseSolver {
 		}
 
 		parts.put(BodyPart.HEAD, head(p, torso));
-		if (!shouldersVisible) return new PoseFrame(timestampNanos, parts);
+		if (!shouldersVisible) {
+			ground = null;
+			return new PoseFrame(timestampNanos, parts);
+		}
 
-		parts.put(BodyPart.TORSO, torsoPose(torso, hipWeight > 0f));
+		PoseFrame.Root root = root(p, torso, hipsVisible, timestampNanos);
+		parts.put(BodyPart.TORSO, torsoPose(torso, hipWeight > 0f, root.yaw()));
 		parts.put(BodyPart.RIGHT_ARM, limb(p, torso, BodyPart.RIGHT_ARM, RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST));
 		parts.put(BodyPart.LEFT_ARM, limb(p, torso, BodyPart.LEFT_ARM, LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST));
 		if (RETARGET) retargetHands(p, torso, parts);
 		parts.put(BodyPart.RIGHT_LEG, limb(p, torso, BodyPart.RIGHT_LEG, RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE));
 		parts.put(BodyPart.LEFT_LEG, limb(p, torso, BodyPart.LEFT_LEG, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE));
-		return new PoseFrame(timestampNanos, parts);
+		return new PoseFrame(timestampNanos, parts, root);
 	}
 
 	public boolean seen(int i) { return seen[i]; }
@@ -605,16 +630,70 @@ public final class PoseSolver {
 	 * columns of the rotation matrix, decomposed in Minecraft's Z-Y-X order. Limited to what a spine
 	 * can do, so a tracking glitch can't fold the body in half.
 	 */
-	private PartPose torsoPose(Basis b, boolean hipsVisible) {
-		// Express the torso in the game's upright frame: undo the camera's tilt measured in calibration.
+	private PartPose torsoPose(Basis b, boolean hipsVisible, float bodyYaw) {
+		// Express the torso in the game's upright frame: undo the camera's tilt measured in calibration,
+		// then the whole body's turn, so what is left is the twist above the hips.
 		float[][] c = cameraCorrection();
-		PartPose e = c == null ? eulerOf(b.x, b.y, b.z, hipsVisible)
-				: eulerOf(mul(c, b.x), mul(c, b.y), mul(c, b.z), hipsVisible);
+		float[] x = b.x, y = b.y, z = b.z;
+		if (c != null) {
+			x = mul(c, x);
+			y = mul(c, y);
+			z = mul(c, z);
+		}
+		if (bodyYaw != 0f) {
+			float[][] unturn = rotationZYX(0f, -bodyYaw, 0f);
+			x = mul(unturn, x);
+			y = mul(unturn, y);
+			z = mul(unturn, z);
+		}
+		PartPose e = eulerOf(x, y, z, hipsVisible);
 		return new PartPose(
 				deadZone(clampRange(e.pitch(), TORSO_PITCH_BACK, TORSO_PITCH_FORWARD)),
 				deadZone(clampRange(e.yaw(), -TORSO_YAW, TORSO_YAW)),
 				deadZone(clampRange(e.roll(), -TORSO_ROLL, TORSO_ROLL)),
 				0f, true);
+	}
+
+	/**
+	 * Whole-body motion. Turning comes from the hip line when the hips are in view; otherwise from the
+	 * shoulders' turn beyond what a seated twist explains. Jumping comes from hips and ankles rising
+	 * on screen together (see {@link #GROUND_RISE_TAU}).
+	 */
+	private PoseFrame.Root root(PoseResult p, Basis torso, boolean hipsVisible, long nanos) {
+		float dt = lastNanos == 0L ? 0f : Math.max(0f, Math.min(0.5f, (nanos - lastNanos) / 1e9f));
+		lastNanos = nanos;
+		float[][] c = cameraCorrection();
+		float yaw;
+		if (hipsVisible) {
+			float[] hips = sub(p, LEFT_HIP, RIGHT_HIP);
+			if (c != null) hips = mul(c, hips);
+			yaw = (float) Math.atan2(-hips[2], hips[0]);
+			yaw = Math.abs(yaw) <= BODY_YAW_DEAD_ZONE ? 0f : yaw - Math.signum(yaw) * BODY_YAW_DEAD_ZONE;
+		} else {
+			float[] shoulders = c == null ? torso.x : mul(c, torso.x);
+			float turn = (float) Math.atan2(-shoulders[2], shoulders[0]);
+			yaw = Math.signum(turn) * Math.max(0f, Math.abs(turn) - SEATED_TWIST);
+		}
+		return new PoseFrame.Root(clampRange(yaw, -BODY_YAW, BODY_YAW), jump(p, dt), true);
+	}
+
+	/** How far (metres) the body has jumped off its ground height, or 0. */
+	private float jump(PoseResult p, float dt) {
+		if (metresPerPixel <= 0f || !seen(LEFT_HIP, RIGHT_HIP, LEFT_ANKLE, RIGHT_ANKLE)) {
+			ground = null;
+			return 0f;
+		}
+		float[] y = {(p.imageY()[LEFT_HIP] + p.imageY()[RIGHT_HIP]) / 2, p.imageY()[LEFT_ANKLE], p.imageY()[RIGHT_ANKLE]};
+		if (ground == null) ground = y.clone();
+		float rise = Float.MAX_VALUE;
+		for (int i = 0; i < y.length; i++) {
+			float up = ground[i] - y[i]; // image y grows downwards
+			rise = Math.min(rise, up);
+			float tau = up > 0f ? GROUND_RISE_TAU : GROUND_FALL_TAU;
+			ground[i] += (y[i] - ground[i]) * (1f - (float) Math.exp(-dt / tau));
+		}
+		float metres = rise * metresPerPixel - JUMP_DEAD_ZONE;
+		return clampRange(metres, 0f, JUMP_MAX);
 	}
 
 	/** Minecraft Z-Y-X angles of the rotation whose matrix columns are x, y, z. */

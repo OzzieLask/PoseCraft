@@ -95,6 +95,9 @@ jar {
 	from("LICENSE") {
 		rename { "${it}_$projectName"}
 	}
+	// Bundled third-party models and libraries: ship their notices and license texts with the jar.
+	from("THIRD_PARTY_NOTICES.md")
+	from("licenses") { into "licenses" }
 }
 
 // configure the maven publication

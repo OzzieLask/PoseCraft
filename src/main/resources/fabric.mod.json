@@ -4,7 +4,12 @@
 	"version": "${version}",
 	"name": "PoseCraft",
 	"description": "Drive your player model with your webcam: real-time motion-capture emotes.",
-	"authors": [],
+	"authors": ["OzzieLask"],
+	"contact": {
+		"homepage": "https://github.com/OzzieLask/PoseCraft",
+		"sources": "https://github.com/OzzieLask/PoseCraft",
+		"issues": "https://github.com/OzzieLask/PoseCraft/issues"
+	},
 	"license": "All-Rights-Reserved",
 	"icon": "assets/posecraft/icon.png",
 	"environment": "client",

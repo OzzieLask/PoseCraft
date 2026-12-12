@@ -4,6 +4,21 @@ A client-side Fabric mod for Minecraft 26.3 that turns your webcam into body lan
 
 Status: early development (v0.1). Multiplayer poses work through the PoseCraft relay (demo). *This is a clone of an older repository
 
+## Install
+
+You need Minecraft Java Edition **26.3** and a webcam. Tested on Windows.
+
+1. Install **Fabric Loader** (0.20.1 or newer) for Minecraft 26.3 with the installer from [fabricmc.net/use](https://fabricmc.net/use/installer/).
+2. Download **Fabric API** for 26.3 from [Modrinth](https://modrinth.com/mod/fabric-api).
+3. Download the PoseCraft `.jar` from the [Releases page](https://github.com/OzzieLask/PoseCraft/releases). Use the file **without** `-sources` in its name.
+4. Put both jars in your `.minecraft\mods` folder. On Windows, press Win+R, type `%appdata%\.minecraft\mods` and press Enter. Create the `mods` folder if it doesn't exist.
+5. Start the **Fabric 26.3** profile in the Minecraft Launcher.
+6. In a world, press **M** to start mocap. Step back so the camera sees you from the waist up and follow the on-screen T-pose calibration. Press **K** any time to recalibrate.
+
+Player Animation Library and Bendable Cuboids are bundled inside PoseCraft; you don't need to install them. [Mod Menu](https://modrinth.com/mod/modmenu) is optional and adds a Config button.
+
+Close other apps that use the webcam (Zoom, Discord, OBS) first: only one app can use it at a time.
+
 ## How it works
 
 - **Capture:** the webcam is read through SDL3's camera API, which ships with Minecraft. (To help me establish Contact Snaps and debug)

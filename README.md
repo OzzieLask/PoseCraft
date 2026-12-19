@@ -6,7 +6,7 @@ Status: early development (v0.1). Multiplayer poses work through the PoseCraft r
 
 ## Install
 
-You need Minecraft Java Edition **26.3** and a webcam. Tested on Windows.
+You need Minecraft Java Edition **26.3**, a webcam, and **64-bit Windows** (mocap doesn't run on Mac or Linux yet).
 
 1. Install **Fabric Loader** (0.20.1 or newer) for Minecraft 26.3 with the installer from [fabricmc.net/use](https://fabricmc.net/use/installer/).
 2. Download **Fabric API** for 26.3 from [Modrinth](https://modrinth.com/mod/fabric-api).

@@ -53,6 +53,10 @@ public final class MocapController {
 			}
 			return;
 		}
+		if (!BlazePoseTracker.isSupported()) {
+			notifyPlayer("posecraft.error.unsupported_os");
+			return;
+		}
 		if (!WebcamCapture.initSubsystem()) {
 			notifyPlayer("posecraft.error.camera_init");
 			return;

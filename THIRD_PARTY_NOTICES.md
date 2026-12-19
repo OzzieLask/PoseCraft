@@ -17,7 +17,8 @@ license text is in `licenses/LICENSE-Apache-2.0.txt`.
 
 Microsoft ONNX Runtime (https://github.com/microsoft/onnxruntime). Licensed
 under the MIT License (`licenses/LICENSE-onnxruntime-MIT.txt`). Its own
-third-party notices ship inside the bundled ONNX Runtime jar.
+third-party notices ship inside the bundled ONNX Runtime jar, which is repacked to
+contain only the Windows x64 native libraries.
 
 ## Player Animation Library and Bendable Cuboids
 

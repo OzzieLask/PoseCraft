@@ -14,3 +14,6 @@ rootProject.name = 'posecraft'
 
 // The pose relay: a small standalone server (not a Minecraft mod) that passes poses between players.
 include 'relay'
+
+// ONNX Runtime with only the Windows files, to keep the mod jar small.
+include 'onnxruntime-windows'

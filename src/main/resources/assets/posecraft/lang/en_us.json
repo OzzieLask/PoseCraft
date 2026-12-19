@@ -6,6 +6,7 @@
 	"posecraft.error.camera_init": "PoseCraft: couldn't start the camera system",
 	"posecraft.error.no_camera": "PoseCraft: no webcam found",
 	"posecraft.error.permission": "PoseCraft: camera access denied (check your OS privacy settings)",
+	"posecraft.error.unsupported_os": "PoseCraft: mocap only works on 64-bit Windows for now",
 	"posecraft.error.generic": "PoseCraft stopped: %s",
 	"key.posecraft.preview": "Toggle Preview",
 	"posecraft.preview.on": "PoseCraft preview: ON",

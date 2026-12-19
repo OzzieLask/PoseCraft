@@ -48,6 +48,12 @@ public final class BlazePoseTracker implements AutoCloseable {
 	/** Highest person-detector confidence from the last detector run (0..1); for diagnostics. */
 	public float lastDetectionScore() { return lastDetectionScore; }
 
+	/** The mod only bundles the 64-bit Windows build of ONNX Runtime, to keep the download small. */
+	public static boolean isSupported() {
+		return System.getProperty("os.name", "").startsWith("Windows")
+				&& System.getProperty("os.arch", "").equals("amd64");
+	}
+
 	public BlazePoseTracker() throws OrtException, IOException {
 		env = OrtEnvironment.getEnvironment();
 		OrtSession.SessionOptions options = new OrtSession.SessionOptions();

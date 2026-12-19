@@ -61,8 +61,10 @@ dependencies {
 	localRuntime "maven.modrinth:modmenu:${project.modmenu_version}"
 
 	// Pose-model inference (BlazePose ONNX). Bundled inside the mod jar so it works offline.
-	implementation "com.microsoft.onnxruntime:onnxruntime:${project.onnxruntime_version}"
-	include "com.microsoft.onnxruntime:onnxruntime:${project.onnxruntime_version}"
+	// Compile against the official jar; run and ship the Windows-only repack (onnxruntime-windows/).
+	compileOnly "com.microsoft.onnxruntime:onnxruntime:${project.onnxruntime_version}"
+	runtimeOnly project(":onnxruntime-windows")
+	include project(":onnxruntime-windows")
 }
 
 processResources {

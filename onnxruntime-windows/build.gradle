@@ -1,0 +1,26 @@
+// ONNX Runtime repacked with only its Windows x64 native libraries. The official jar also carries
+// Linux and macOS builds plus debug symbols, which made the mod about 50 MB bigger.
+plugins {
+	id 'java'
+}
+
+group = 'com.posecraft'
+version = project.onnxruntime_version
+
+repositories {
+	mavenCentral()
+}
+
+configurations {
+	onnxruntime
+}
+
+dependencies {
+	onnxruntime "com.microsoft.onnxruntime:onnxruntime:${project.onnxruntime_version}"
+}
+
+jar {
+	from { configurations.onnxruntime.collect { zipTree(it) } }
+	exclude 'ai/onnxruntime/native/linux-*/**', 'ai/onnxruntime/native/osx-*/**', 'META-INF/MANIFEST.MF'
+	includeEmptyDirs = false
+}

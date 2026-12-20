@@ -131,22 +131,8 @@ public final class BlazePoseTracker implements AutoCloseable {
 	// ---------------------------------------------------------------- landmarks
 
 	private PoseResult landmarks(Frame frame, Roi roi) throws OrtException {
-		int w = frame.width(), h = frame.height();
-		byte[] rgb = frame.rgb();
 		float cos = (float) Math.cos(roi.rotation()), sin = (float) Math.sin(roi.rotation());
-
-		// Rotated crop -> 256x256, values in [0, 1].
-		lmInput.clear();
-		for (int v = 0; v < LM_SIZE; v++) {
-			float ny = ((v + 0.5f) / LM_SIZE - 0.5f) * roi.size();
-			for (int u = 0; u < LM_SIZE; u++) {
-				float nx = ((u + 0.5f) / LM_SIZE - 0.5f) * roi.size();
-				float sx = roi.cx() + nx * cos - ny * sin - 0.5f;
-				float sy = roi.cy() + nx * sin + ny * cos - 0.5f;
-				sampleInto(lmInput, rgb, w, h, sx, sy, 1f / 255f, 0f);
-			}
-		}
-		lmInput.flip();
+		crop(frame, roi, LM_SIZE, lmInput);
 
 		float[] lm;
 		float flag;
@@ -186,6 +172,24 @@ public final class BlazePoseTracker implements AutoCloseable {
 
 	// ---------------------------------------------------------------- helpers
 
+	/** Fills {@code out} with a rotated square crop of the image, scaled to size x size, values in [0, 1]. */
+	static void crop(Frame frame, Roi roi, int size, FloatBuffer out) {
+		int w = frame.width(), h = frame.height();
+		byte[] rgb = frame.rgb();
+		float cos = (float) Math.cos(roi.rotation()), sin = (float) Math.sin(roi.rotation());
+		out.clear();
+		for (int v = 0; v < size; v++) {
+			float ny = ((v + 0.5f) / size - 0.5f) * roi.size();
+			for (int u = 0; u < size; u++) {
+				float nx = ((u + 0.5f) / size - 0.5f) * roi.size();
+				float sx = roi.cx() + nx * cos - ny * sin - 0.5f;
+				float sy = roi.cy() + nx * sin + ny * cos - 0.5f;
+				sampleInto(out, rgb, w, h, sx, sy, 1f / 255f, 0f);
+			}
+		}
+		out.flip();
+	}
+
 	/** Bilinear sample of an RGB24 image at (x, y) pixel coords; writes 3 normalized floats. */
 	private static void sampleInto(FloatBuffer out, byte[] rgb, int w, int h, float x, float y, float mul, float add) {
 		if (x < -0.5f || y < -0.5f || x > w - 0.5f || y > h - 0.5f) {
@@ -207,7 +211,7 @@ public final class BlazePoseTracker implements AutoCloseable {
 
 	private static float sigmoid(float x) { return 1f / (1f + (float) Math.exp(-x)); }
 
-	private static float[] readFloats(OrtSession.Result result, String name) throws OrtException {
+	static float[] readFloats(OrtSession.Result result, String name) throws OrtException {
 		OnnxTensor t = (OnnxTensor) result.get(name).orElseThrow(() -> new OrtException("missing output " + name));
 		FloatBuffer fb = t.getFloatBuffer();
 		float[] arr = new float[fb.remaining()];
@@ -215,11 +219,11 @@ public final class BlazePoseTracker implements AutoCloseable {
 		return arr;
 	}
 
-	private static FloatBuffer directFloats(int n) {
+	static FloatBuffer directFloats(int n) {
 		return ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
 	}
 
-	private static byte[] readResource(String name) throws IOException {
+	static byte[] readResource(String name) throws IOException {
 		try (InputStream in = BlazePoseTracker.class.getResourceAsStream(MODEL_DIR + name)) {
 			if (in == null) throw new IOException("Missing model resource " + name);
 			return in.readAllBytes();

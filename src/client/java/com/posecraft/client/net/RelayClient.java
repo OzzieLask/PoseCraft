@@ -131,7 +131,7 @@ public final class RelayClient {
 		}
 
 		if (MocapState.isShowing()) {
-			ByteBuffer packet = ByteBuffer.allocate(64);
+			ByteBuffer packet = ByteBuffer.allocate(128);
 			packet.put((byte) 1);
 			PoseCodec.encode(MocapState.latest(), config.exaggeration, packet);
 			byte[] bytes = java.util.Arrays.copyOf(packet.array(), packet.position());

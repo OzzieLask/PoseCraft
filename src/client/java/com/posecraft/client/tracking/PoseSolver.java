@@ -7,6 +7,9 @@ import com.posecraft.pose.PoseFrame;
 import com.posecraft.pose.PoseFrame.BodyPart;
 import com.posecraft.pose.PoseFrame.PartPose;
 import java.util.EnumMap;
+import org.joml.Matrix3f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 /**
  * Turns BlazePose world landmarks into Minecraft model-part rotations. Stateful (visibility
@@ -25,9 +28,18 @@ import java.util.EnumMap;
  * (arms can't reach far behind the back, forearms rarely point backwards, knees only bend one way),
  * a bias towards "in front", agreement with the model's own depth guess, and a preference for
  * keeping the previous choice.
+ *
+ * <p>Arms go further ({@link ArmDepth}): they reach far enough towards the camera for perspective to
+ * matter, so they are solved along real viewing rays. Legs keep the simpler flat version above.
  */
 public final class PoseSolver {
+	/** A hidden forearm relaxes to this much forward bend over RELAX seconds; a returning one eases in over RETURN. */
+	private static final float RELAXED_BEND = 0.5f, FORE_RELAX_TAU = 0.8f, FORE_RETURN_TAU = 0.07f;
+	/** Arm movement in one webcam frame (in arm lengths) that needs a second frame to confirm it. */
+	private static final float ARM_LEAP = 0.45f;
 	private static final float VIS_ON = 0.6f;
+	/** How far a folded upper arm swings towards the forearm, and how folded (-cos of the bend) gets all of it. */
+	private static final float UNFOLD = 0.75f, UNFOLD_FULL = 0.7f;
 	private static final float VIS_OFF = 0.35f;
 
 	private final boolean[] seen = new boolean[PoseResult.COUNT];
@@ -37,6 +49,14 @@ public final class PoseSolver {
 	private PartPose rawTorso = PartPose.HIDDEN;
 	/** Metres per image pixel, so 2D image directions can be mixed with BlazePose's metric depth. */
 	private float metresPerPixel = -1f;
+	/**
+	 * Focal length as a fraction of image height, for a typical webcam (~75° diagonal field of view).
+	 * Real webcams vary by some 10-20%, which the arm solver tolerates.
+	 */
+	private static final float FOCAL_PER_HEIGHT = 1.3f;
+	private float focal = FOCAL_PER_HEIGHT * 480;
+	/** Upper arm's on-screen length, as a part of its real length, from which its elbow counts as in plain view. */
+	private static final float ELBOW_PLAIN_LOW = 0.6f, ELBOW_PLAIN_HIGH = 0.8f;
 	/** Upper arm on-screen length / real length: below LOW the elbow is ignored, above HIGH fully trusted. */
 	private static final float ELBOW_TRUST_LOW = 0.4f, ELBOW_TRUST_HIGH = 0.7f;
 	/** Torso limits (radians): lean back / forward bow, twist, side lean. Positive pitch = bowing forwards. */
@@ -67,6 +87,9 @@ public final class PoseSolver {
 	/** Ground heights (image y, pixels) of the hip midpoint and the left and right ankles; null = not tracking. */
 	private float[] ground;
 	private long lastNanos;
+	/** Seconds since the previous {@link #solve}; 0 on the first. */
+	private float frameDt;
+	private long lastSolveNanos;
 
 	/**
 	 * Bones used to estimate {@link #metresPerPixel}: pairs of landmarks. Torso and head only: an arm
@@ -85,6 +108,15 @@ public final class PoseSolver {
 		limbs.put(BodyPart.LEFT_LEG, new Limb(false, Segment.LEFT_THIGH, Segment.LEFT_SHIN));
 	}
 
+	/** Webcam image size in pixels, which sets how strong perspective is. */
+	private int frameWidth = 640, frameHeight = 480;
+
+	public void setFrameSize(int width, int height) {
+		focal = FOCAL_PER_HEIGHT * Math.min(width, height);
+		frameWidth = width;
+		frameHeight = height;
+	}
+
 	public void setCalibration(Calibration calibration) { this.calibration = calibration; }
 
 	/** Head angles from the last {@link #solve} before the calibration offset (for calibrating). */
@@ -93,7 +125,12 @@ public final class PoseSolver {
 	/** Torso angles from the last {@link #solve} before camera correction, or HIDDEN (for calibrating). */
 	public PartPose rawTorso() { return rawTorso; }
 
-	public PoseFrame solve(PoseResult p, long timestampNanos) {
+	public PoseFrame solve(PoseResult p, long timestampNanos) { return solve(p, HandResult.Pair.NONE, timestampNanos); }
+
+	/** @param hands close-up hand tracking for the same frame: turns the wrists (see {@link #wrist}) */
+	public PoseFrame solve(PoseResult p, HandResult.Pair hands, long timestampNanos) {
+		frameDt = lastSolveNanos == 0L ? 0f : Math.max(0f, Math.min(0.5f, (timestampNanos - lastSolveNanos) / 1e9f));
+		lastSolveNanos = timestampNanos;
 		updateSeen(p);
 		updateScale(p);
 		EnumMap<BodyPart, PartPose> parts = new EnumMap<>(BodyPart.class);
@@ -118,9 +155,14 @@ public final class PoseSolver {
 
 		PoseFrame.Root root = root(p, torso, hipsVisible, timestampNanos);
 		parts.put(BodyPart.TORSO, torsoPose(torso, hipWeight > 0f, root.yaw()));
+		limbs.get(BodyPart.RIGHT_ARM).hand = hands.right();
+		limbs.get(BodyPart.LEFT_ARM).hand = hands.left();
 		parts.put(BodyPart.RIGHT_ARM, limb(p, torso, BodyPart.RIGHT_ARM, RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST));
 		parts.put(BodyPart.LEFT_ARM, limb(p, torso, BodyPart.LEFT_ARM, LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST));
 		if (RETARGET) retargetHands(p, torso, parts);
+		parts.put(BodyPart.RIGHT_ARM, wrist(limbs.get(BodyPart.RIGHT_ARM), torso, parts.get(BodyPart.RIGHT_ARM), hands.right()));
+		parts.put(BodyPart.LEFT_ARM, wrist(limbs.get(BodyPart.LEFT_ARM), torso, parts.get(BodyPart.LEFT_ARM), hands.left()));
+		leanIn(p, torso, hipWeight, parts);
 		parts.put(BodyPart.RIGHT_LEG, limb(p, torso, BodyPart.RIGHT_LEG, RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE));
 		parts.put(BodyPart.LEFT_LEG, limb(p, torso, BodyPart.LEFT_LEG, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE));
 		return new PoseFrame(timestampNanos, parts, root);
@@ -143,11 +185,65 @@ public final class PoseSolver {
 
 	// ---------------------------------------------------------------- limbs
 
+	/** How long an arm has to be out of the picture, or back in it, before that counts (seconds). */
+	private static final float SETTLE_SECONDS = 0.2f;
+
+	/**
+	 * Whether an arm is only being guessed at. Sitting at a desk, a resting arm is below the picture; the
+	 * model still makes up an elbow and a hand for it, differently every frame.
+	 */
+	private boolean offCamera(PoseResult p, Limb limb, int elbow, int wrist) {
+		if (limb.hand != null) { // a recognised hand is proof
+			limb.changing = 0f;
+			return limb.away = false;
+		}
+		boolean elbowIn = inPicture(p, elbow), wristIn = inPicture(p, wrist);
+		if (limb.away) { // coming back takes a clear view, not a guess that wandered into the picture
+			elbowIn &= p.visibility()[elbow] >= VIS_ON;
+			wristIn &= p.visibility()[wrist] >= VIS_ON;
+		}
+		// Time spent disagreeing with the current answer; short blips (a fast punch) don't change it.
+		limb.changing = (elbowIn || wristIn) == limb.away ? limb.changing + frameDt : 0f;
+		if (limb.changing >= SETTLE_SECONDS) {
+			limb.away = !limb.away;
+			limb.changing = 0f;
+		}
+		return limb.away;
+	}
+
+	private boolean inPicture(PoseResult p, int i) { return inPicture(p, i, 0f); }
+
+	/** @param margin how far from the picture's edge it has to be, as a share of the picture's height */
+	private boolean inPicture(PoseResult p, int i, float margin) {
+		float x = p.imageX()[i], y = p.imageY()[i], m = margin * frameHeight;
+		return x > m && y > m && x < frameWidth - m && y < frameHeight - m;
+	}
+
 	private PartPose limb(PoseResult p, Basis torso, BodyPart part, int root, int mid, int end) {
-		if (!seen(root, mid)) return PartPose.HIDDEN;
 		Limb limb = limbs.get(part);
+		boolean known = seen(root) && (seen(mid) || limb.hand != null);
+		boolean away = known && limb.arm && offCamera(p, limb, mid, end);
+		if (limb.arm && limb.straight != null && limb.reach.committed() && (!known || away)) {
+			// A fist at the lens hides its own arm: keep punching until it comes back.
+			limb.reaching = limb.reach.update(Float.NaN, Float.NaN, 0f, 0f, frameDt);
+			return limbPose(limb, torso, limb.straight, limb.straight);
+		}
+		if (!known || away) {
+			limb.depth.reset(); // don't compare with a stale pose when it comes back
+			limb.fore = null;
+			limb.foreTrust = 1f;
+			limb.leaping = false;
+			limb.upperDz.reset();
+			limb.lowerDz.reset();
+			limb.reach.reset();
+			limb.reaching = 0f;
+			limb.straight = null;
+			return PartPose.HIDDEN;
+		}
 		float[] upperRaw = bone(p, root, mid);
 		float[] lowerRaw = seen(end) ? bone(p, mid, end) : null;
+
+		if (limb.arm && metresPerPixel > 0f) return arm(p, torso, limb, upperRaw, lowerRaw, root, mid, end);
 
 		float upperLen = limb.upper.length(upperRaw, calibratedLength(limb.upperSeg));
 		float lowerLen = lowerRaw == null ? 0f : limb.lower.length(lowerRaw, calibratedLength(limb.lowerSeg));
@@ -155,11 +251,152 @@ public final class PoseSolver {
 
 		float[] upper = normalize(withDepth(upperRaw, upperLen, limb.upperSign));
 		float[] lower = lowerRaw == null ? null : normalize(withDepth(lowerRaw, lowerLen, limb.lowerSign));
-		if (limb.arm && lower != null) {
-			float[][] fixed = trustWrist(limb, upperRaw, upperLen, lowerRaw, lowerLen, upper, lower);
+		return limbPose(limb, torso, upper, lower);
+	}
+
+	/** An arm, solved in true perspective: see {@link ArmDepth}. */
+	private PartPose arm(PoseResult p, Basis torso, Limb limb, float[] upperRaw, float[] lowerRaw, int root, int mid, int end) {
+		float upperCal = armLength(Segment.LEFT_UPPER_ARM, Segment.RIGHT_UPPER_ARM);
+		float lowerCal = armLength(Segment.LEFT_FOREARM, Segment.RIGHT_FOREARM);
+		float upperLen = upperCal > 0f ? upperCal : limb.upper.length(upperRaw, 0f);
+		float lowerLen = lowerRaw == null ? 0f : lowerCal > 0f ? lowerCal : limb.lower.length(lowerRaw, 0f);
+
+		// Distance from the camera: how small a metre looks at the torso. Rays are measured from the
+		// middle of the shoulders, matching the pose model, which also looks straight at the person.
+		float distance = focal * metresPerPixel;
+		float shoulderDepth = p.wz(root) - (p.wz(LEFT_SHOULDER) + p.wz(RIGHT_SHOULDER)) / 2;
+		float z = distance + 0.5f * shoulderDepth; // damped like torsoBasis
+		float[] rootRay = ray(p, root);
+		float[] shoulder = {rootRay[0] * z, rootRay[1] * z, z};
+		float[] elbowRay = ray(p, mid);
+		float[] wristRay = lowerRaw == null ? null : ray(p, end);
+
+		float[][] bones = limb.depth.solve(shoulder, elbowRay, wristRay, upperLen, lowerLen,
+				upperRaw[2], lowerRaw == null ? 0f : lowerRaw[2],
+				lowerRaw == null ? Float.NaN : handDepth(p, limb, end), torso.z);
+		float[] upper = asSeen(limb.upperDz, bones[0], upperRaw);
+		float[] lower = bones[1] == null ? null : asSeen(limb.lowerDz, bones[1], lowerRaw);
+		if (lower != null) {
+			float[][] fixed = trustWrist(limb, shoulder, wristRay, upperLen + lowerLen, bones[0], bones[1], upper, lower,
+					(float) Math.hypot(upperRaw[0], upperRaw[1]) / Math.max(0.05f, upperLen));
 			upper = fixed[0];
 			lower = fixed[1];
 		}
+		float[][] steady = steady(limb, torso.toLocal(upper), lower == null ? null : torso.toLocal(lower));
+		upper = torso.toWorld(steady[0]);
+		lower = torso.toWorld(steady[1]);
+		upper = unfold(upper, lower);
+
+		// Thrown at the camera: straighten the arm out towards where the hand is in the picture.
+		float nearer = limb.hand == null ? Float.NaN : distance - Reach.distance(limb.hand, focal);
+		float fore = lowerRaw == null || !inPicture(p, end, REACH_MARGIN) ? Float.NaN : (float) Math.hypot(p.imageX()[end] - p.imageX()[mid], p.imageY()[end] - p.imageY()[mid])
+				* metresPerPixel / Math.max(0.05f, lowerLen);
+		float below = (p.imageY()[end] - p.imageY()[root]) * metresPerPixel;
+		limb.reaching = limb.reach.update(nearer, fore, below, limb.contact, frameDt);
+		// A hand lost at the lens leaves a made-up wrist behind, so then the last good direction is kept.
+		if (wristRay != null && (limb.hand != null || limb.straight == null || (inPicture(p, end, REACH_MARGIN) && p.visibility()[end] >= VIS_ON))) {
+			limb.straight = normalize(ArmDepth.onRay(shoulder, wristRay, upperLen + lowerLen, true));
+		}
+		if (limb.straight != null && limb.reaching > 0.01f) {
+			upper = blend(upper, limb.straight, limb.reaching);
+			lower = blend(lower, limb.straight, limb.reaching);
+		}
+		return limbPose(limb, torso, upper, lower);
+	}
+
+	/**
+	 * Bone direction that looks like the webcam picture: how far it points towards the camera comes from
+	 * the depth solve (smoothed), its direction on screen straight from the image. Without this, small
+	 * depth errors leak into sideways movement through perspective and shrink a wave to half its swing.
+	 * Bones pointing nearly at the camera do need the perspective-corrected direction: their
+	 * on-screen part is mostly perspective.
+	 */
+	private float[] asSeen(OneEuroFilter depthFilter, float[] solved, float[] raw) {
+		float[] s = normalize(solved);
+		float z = clamp(depthFilter.filter(s[2], frameDt));
+		float t = clamp01((Math.abs(z) - 0.6f) / 0.3f);
+		float seen = (float) Math.hypot(raw[0], raw[1]), solvedXy = (float) Math.hypot(s[0], s[1]);
+		if (seen < 1e-4f || solvedXy < 1e-4f) return s;
+		float x = raw[0] / seen * (1 - t) + s[0] / solvedXy * t, y = raw[1] / seen * (1 - t) + s[1] / solvedXy * t;
+		float len = Math.max(1e-4f, (float) Math.hypot(x, y));
+		float flat = (float) Math.sqrt(Math.max(0f, 1f - z * z));
+		return normalize(new float[] {x / len * flat, y / len * flat, z});
+	}
+
+	/**
+	 * Takes out tracking glitches (torso-space bone directions in and out).
+	 *
+	 * <p>A hand that blurs or leaves the picture used to snap the elbow straight for a frame or two,
+	 * which was most of the visible twitching. Now the forearm stays where it was, slowly relaxes if
+	 * the hand stays away, and eases back when it returns. A sudden leap of the whole arm has to be
+	 * confirmed by a second webcam frame before it is believed.
+	 */
+	private float[][] steady(Limb limb, float[] upper, float[] lower) {
+		if (lower == null) {
+			limb.foreTrust = 0f;
+			float[] relaxed = normalize(new float[] {upper[0], upper[1], upper[2] - RELAXED_BEND});
+			float ease = 1f - (float) Math.exp(-frameDt / FORE_RELAX_TAU);
+			lower = limb.fore == null ? relaxed : blend(limb.fore, relaxed, ease);
+		} else if (limb.fore != null && limb.foreTrust < 0.99f) {
+			limb.foreTrust += (1f - limb.foreTrust) * (1f - (float) Math.exp(-frameDt / FORE_RETURN_TAU));
+			lower = blend(limb.fore, lower, limb.foreTrust);
+		}
+		if (limb.fore != null) {
+			float leap = 0f;
+			for (int i = 0; i < 3; i++) {
+				float d = 0.4f * (upper[i] - limb.up[i]) + 0.6f * (lower[i] - limb.fore[i]);
+				leap += d * d;
+			}
+			if (leap > ARM_LEAP * ARM_LEAP && !limb.leaping) {
+				limb.leaping = true;
+				return new float[][] {limb.up, limb.fore};
+			}
+		}
+		limb.leaping = false;
+		limb.up = upper;
+		limb.fore = lower;
+		return new float[][] {upper, lower};
+	}
+
+	/**
+	 * Lifts the elbow of a tightly folded arm. Copying a real fold onto Minecraft's short, thick arm
+	 * crumples it into a stub at the shoulder: hands held up beside the face ended up below the chin.
+	 * The forearm keeps its exact direction (it carries the gesture); the upper arm swings towards it,
+	 * so the hand rises to where the real one is. Arms bent less than a right angle don't change.
+	 */
+	private static float[] unfold(float[] upper, float[] lower) {
+		float t = clamp01(-dot(upper, lower) / UNFOLD_FULL);
+		float k = UNFOLD * t * t * (3 - 2 * t);
+		return normalize(new float[] {upper[0] + lower[0] * k, upper[1] + lower[1] * k, upper[2] + lower[2] * k});
+	}
+
+	/** Viewing ray of a landmark as {x/z, y/z}, relative to looking straight at the shoulders. */
+	private float[] ray(PoseResult p, int i) {
+		float cx = (p.imageX()[LEFT_SHOULDER] + p.imageX()[RIGHT_SHOULDER]) / 2;
+		float cy = (p.imageY()[LEFT_SHOULDER] + p.imageY()[RIGHT_SHOULDER]) / 2;
+		return new float[] {(p.imageX()[i] - cx) / focal, (p.imageY()[i] - cy) / focal};
+	}
+
+	/**
+	 * Distance of the hand from the camera judged by its size: the model knows how big the palm is in
+	 * metres, the image shows how big it looks. NaN when the hand isn't clearly seen.
+	 */
+	private float handDepth(PoseResult p, Limb limb, int wrist) {
+		int pinky = wrist + 2, index = wrist + 4;
+		if (!seen(wrist, pinky, index)) return limb.handDepth = Float.NaN;
+		int[][] palm = {{wrist, index}, {wrist, pinky}, {index, pinky}};
+		float image = 0f, world = 0f;
+		for (int[] e : palm) {
+			image += Math.hypot(p.imageX()[e[0]] - p.imageX()[e[1]], p.imageY()[e[0]] - p.imageY()[e[1]]);
+			world += Math.hypot(p.wx(e[0]) - p.wx(e[1]), p.wy(e[0]) - p.wy(e[1]));
+		}
+		if (image < 12f || world < 0.05f) return limb.handDepth = Float.NaN;
+		float d = focal * world / image;
+		limb.handDepth = Float.isNaN(limb.handDepth) ? d : limb.handDepth + (d - limb.handDepth) * 0.3f;
+		return limb.handDepth;
+	}
+
+	private static PartPose limbPose(Limb limb, Basis torso, float[] upper, float[] lower) {
 		float[] upperLocal = torso.toLocal(upper);
 		float pitch = (float) Math.asin(clamp(upperLocal[2]));
 		float roll = (float) Math.atan2(-upperLocal[0], upperLocal[1]);
@@ -230,30 +467,26 @@ public final class PoseSolver {
 	 * <p>The elbow is trusted when the upper arm is long on screen (not foreshortened) and lies
 	 * on the same side as the wrist. In between, the two answers are blended.
 	 */
-	private static float[][] trustWrist(Limb limb, float[] upperRaw, float upperLen, float[] lowerRaw, float lowerLen,
-			float[] upper, float[] lower) {
-		float ux = upperRaw[0], uy = upperRaw[1];
-		float wx = upperRaw[0] + lowerRaw[0], wy = upperRaw[1] + lowerRaw[1];
-		float upScreen = (float) Math.sqrt(ux * ux + uy * uy);
-		float wScreen = (float) Math.sqrt(wx * wx + wy * wy);
+	private static float[][] trustWrist(Limb limb, float[] shoulder, float[] wristRay, float total,
+			float[] upperBone, float[] lowerBone, float[] upper, float[] lower, float elbowSeen) {
+		float wx = upperBone[0] + lowerBone[0], wy = upperBone[1] + lowerBone[1], wz = upperBone[2] + lowerBone[2];
+		float upScreen = (float) Math.hypot(upper[0], upper[1]); // 1 = flat to the camera, 0 = pointing at it
+		float wScreen = (float) Math.hypot(wx, wy);
 
-		float trust = clamp01((upScreen / Math.max(upperLen, 1e-4f) - ELBOW_TRUST_LOW) / (ELBOW_TRUST_HIGH - ELBOW_TRUST_LOW));
+		float trust = clamp01((upScreen - ELBOW_TRUST_LOW) / (ELBOW_TRUST_HIGH - ELBOW_TRUST_LOW));
 		if (upScreen > 1e-4f && wScreen > 1e-4f) {
 			// An elbow on the opposite side of the shoulder from the wrist is a tracking error.
-			float cos = (ux * wx + uy * wy) / (upScreen * wScreen);
-			trust *= clamp01(cos / 0.3f);
+			float cos = (upper[0] * wx + upper[1] * wy) / (upScreen * wScreen);
+			// Unless the upper arm shows at nearly full length: then the elbow is in plain view, and the
+			// arm really is folded (fists up in a guard, with the elbows hanging and the hands above).
+			trust *= Math.max(clamp01(cos / 0.3f), clamp01((elbowSeen - ELBOW_PLAIN_LOW) / (ELBOW_PLAIN_HIGH - ELBOW_PLAIN_LOW)));
 		}
-		limb.elbowTrust += (trust - limb.elbowTrust) * 0.3f; // smooth so the arm doesn't flicker
+		limb.elbowTrust += (trust - limb.elbowTrust) * 0.6f; // smooth so the arm doesn't flicker, but quick enough for a punch
 		float t = limb.elbowTrust;
 		if (t > 0.99f) return new float[][] {upper, lower};
 
-		// Straight arm reaching the wrist: depth from the full arm length (in front unless the
-		// model is clearly sure the hand is behind the shoulder).
-		float total = upperLen + lowerLen;
-		float depth = (float) Math.sqrt(Math.max(0f, total * total - wScreen * wScreen));
-		float modelDz = upperRaw[2] + lowerRaw[2];
-		float sign = modelDz > 0.25f * total ? 1f : -1f;
-		float[] straight = normalize(new float[] {wx, wy, sign * depth});
+		// Straight arm reaching the wrist, in front unless the hand was clearly placed behind.
+		float[] straight = normalize(ArmDepth.onRay(shoulder, wristRay, total, wz <= 0.25f * total));
 		return new float[][] {blend(straight, upper, t), blend(straight, lower, t)};
 	}
 
@@ -262,6 +495,86 @@ public final class PoseSolver {
 	}
 
 	private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
+
+	// ---------------------------------------------------------------- wrists
+
+	/** Furthest the hand tilts away from the forearm, and turns around it (radians): about as far as a real one. */
+	private static final float WRIST_MAX_TILT = (float) Math.toRadians(55), WRIST_MAX_TURN = (float) Math.toRadians(95);
+	/** Smoothing of the hand's angle; when the hand is lost, hold it this long, then straighten (seconds). */
+	private static final float WRIST_TAU = 0.08f, WRIST_LEAP = 0.8f, WRIST_HOLD = 0.5f, WRIST_RELAX_TAU = 0.5f;
+
+	/** Unit vector between two hand landmarks in torso space. */
+	private static float[] handBone(Basis torso, HandResult h, int from, int to) {
+		float[] w = h.world();
+		return torso.toLocal(normalize(new float[] {w[to * 3] - w[from * 3], w[to * 3 + 1] - w[from * 3 + 1], w[to * 3 + 2] - w[from * 3 + 2]}));
+	}
+
+	/**
+	 * 0..1: how far a hand's angle can be believed. With the fingers towards the camera the model mixes
+	 * up palm and back, and then also takes a left hand for a right one. Hands cut off by the edge of
+	 * the picture are guesswork too.
+	 */
+	private float handTrust(HandResult h, boolean right) {
+		int outside = 0;
+		for (int i = 0; i < HandResult.COUNT; i++) {
+			if (h.imageX()[i] < 0 || h.imageY()[i] < 0 || h.imageX()[i] > frameWidth || h.imageY()[i] > frameHeight) outside++;
+		}
+		if (outside > HandResult.COUNT / 4) return 0f;
+		return clamp01(((right ? h.rightness() : 1f - h.rightness()) - 0.5f) / 0.3f) * clamp01((h.score() - 0.5f) / 0.3f);
+	}
+
+	/**
+	 * Turns the hand as the real one is turned, whatever the Minecraft forearm ended up doing: the
+	 * hand's direction in space is measured and expressed relative to the final forearm.
+	 */
+	private PartPose wrist(Limb limb, Basis torso, PartPose arm, HandResult hand) {
+		if (!arm.visible()) {
+			limb.wrist.identity();
+			return arm;
+		}
+		float trust = hand == null ? 0f : handTrust(hand, limb == limbs.get(BodyPart.RIGHT_ARM));
+		float[] y = trust > 0f ? handBone(torso, hand, HandResult.WRIST, HandResult.MIDDLE_KNUCKLE) : null;
+		float[] z = y == null ? null : perpendicular(handBone(torso, hand, HandResult.INDEX_KNUCKLE, HandResult.PINKY_KNUCKLE), y);
+		if (z != null) {
+			float[] x = cross(y, z);
+			Quaternionf inSpace = new Quaternionf().setFromNormalized(new Matrix3f(x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2]));
+			Quaternionf target = new Quaternionf().rotationZYX(arm.roll(), arm.yaw(), arm.pitch()).rotateX(-arm.bend()).conjugate().mul(inSpace);
+			limit(target);
+			boolean sudden = between(target, limb.wristSeen) > WRIST_LEAP;
+			limb.wristSeen.set(target);
+			if (!sudden) { // a leap has to show up twice in a row to be believed
+				limb.handLost = 0f;
+				limb.wrist.slerp(target, 1f - (float) Math.exp(-frameDt * trust / WRIST_TAU));
+			}
+		} else {
+			limb.handLost += frameDt;
+			if (limb.handLost > WRIST_HOLD) limb.wrist.slerp(new Quaternionf(), 1f - (float) Math.exp(-frameDt / WRIST_RELAX_TAU));
+		}
+		return arm.withWrist(wristOf(limb));
+	}
+
+	/** Angle between two rotations (radians). */
+	private static float between(Quaternionf a, Quaternionf b) { return 2f * (float) Math.acos(clamp(Math.abs(a.dot(b)))); }
+
+	/** Keeps a wrist rotation within what a wrist can do: some turning around the forearm, then some tilt. */
+	private static void limit(Quaternionf q) {
+		if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+		float turn = 2f * (float) Math.atan2(q.y, q.w);
+		Quaternionf turned = new Quaternionf().rotationY(turn);
+		Quaternionf tilt = new Quaternionf(q).mul(turned.conjugate(new Quaternionf())).normalize();
+		float angle = 2f * (float) Math.acos(clamp(Math.abs(tilt.w)));
+		if (angle > WRIST_MAX_TILT) tilt.set(new Quaternionf().slerp(tilt, WRIST_MAX_TILT / angle));
+		q.set(tilt.mul(turned.rotationY(clampRange(turn, -WRIST_MAX_TURN, WRIST_MAX_TURN))));
+	}
+
+	private static PoseFrame.Wrist wristOf(Limb limb) {
+		Quaternionf q = limb.wrist;
+		float sign = q.w < 0 ? -1f : 1f;
+		float sin = (float) Math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+		if (sin < 1e-4f) return PoseFrame.Wrist.STRAIGHT;
+		float k = sign * 2f * (float) Math.atan2(sin, Math.abs(q.w)) / sin;
+		return new PoseFrame.Wrist(q.x * k, q.y * k, q.z * k);
+	}
 
 	// ---------------------------------------------------------------- contact-aware hands
 
@@ -285,6 +598,10 @@ public final class PoseSolver {
 	 * nose, hand over mouth ~15 cm, hands on hips 12-26 cm from the hip joint (closer to the waist).
 	 */
 	private static final float CONTACT_FULL = 0.10f, CONTACT_RADIUS = 0.22f;
+	/** Hand speeds (metres/second): below SETTLED it may be touching the body, above MOVING it is passing by. */
+	private static final float HAND_SETTLED = 0.25f, HAND_MOVING = 0.6f;
+	/** Seconds over which a burst of hand speed is forgotten, and over which contacts ease in and out. */
+	private static final float HAND_SPEED_TAU = 0.35f, CONTACT_TAU = 0.1f;
 	/** Hands closer together than this (metres) are treated as touching each other (clap, hold hands). */
 	private static final float CLAP_RADIUS = 0.12f;
 	/** Half the arm's thickness: how far outside the head/body a hand is kept. */
@@ -306,8 +623,8 @@ public final class PoseSolver {
 		float[] handR = handPoint(p, RIGHT_WRIST, RIGHT_INDEX, RIGHT_PINKY);
 		float[] handL = handPoint(p, LEFT_WRIST, LEFT_INDEX, LEFT_PINKY);
 		PartPose armR = parts.get(BodyPart.RIGHT_ARM), armL = parts.get(BodyPart.LEFT_ARM);
-		float[] targetR = armR.visible() && handR != null ? handTarget(p, torso, origin, scale, handR, armR, MC_RIGHT_SHOULDER) : null;
-		float[] targetL = armL.visible() && handL != null ? handTarget(p, torso, origin, scale, handL, armL, MC_LEFT_SHOULDER) : null;
+		float[] targetR = armR.visible() && handR != null ? handTarget(p, torso, origin, scale, handR, armR, MC_RIGHT_SHOULDER, limbs.get(BodyPart.RIGHT_ARM)) : null;
+		float[] targetL = armL.visible() && handL != null ? handTarget(p, torso, origin, scale, handL, armL, MC_LEFT_SHOULDER, limbs.get(BodyPart.LEFT_ARM)) : null;
 
 		// Hands touching each other: keep the MC hands as close as the real ones, around their midpoint.
 		if (targetR != null && targetL != null) {
@@ -344,7 +661,7 @@ public final class PoseSolver {
 	}
 
 	/** Where the MC hand should go (torso-space pixels): the arm's own pose, pulled onto nearby contacts. */
-	private float[] handTarget(PoseResult p, Basis torso, float[] origin, float scale, float[] hand, PartPose arm, float[] shoulder) {
+	private float[] handTarget(PoseResult p, Basis torso, float[] origin, float scale, float[] hand, PartPose arm, float[] shoulder, Limb limb) {
 		float[] target = forwardHand(arm, shoulder);
 
 		// Body spots: human landmark (world) -> matching spot on the MC body (torso-space pixels),
@@ -375,8 +692,17 @@ public final class PoseSolver {
 			total += w;
 			best = Math.max(best, w);
 		}
+		// A hand passing the head in a wave isn't touching it: only snap once it has settled, and ease in.
+		float[] rel = {hand[0] - origin[0], hand[1] - origin[1], hand[2] - origin[2]};
+		if (limb.lastHand != null && frameDt > 0f) {
+			float speed = (float) Math.hypot(rel[0] - limb.lastHand[0], rel[1] - limb.lastHand[1]) / frameDt;
+			limb.handSpeed = Math.max(speed, limb.handSpeed * (float) Math.exp(-frameDt / HAND_SPEED_TAU));
+		}
+		limb.lastHand = rel;
+		best *= 1f - clamp01((limb.handSpeed - HAND_SETTLED) / (HAND_MOVING - HAND_SETTLED));
+		limb.contact += (best - limb.contact) * (frameDt <= 0f ? 1f : 1f - (float) Math.exp(-frameDt / CONTACT_TAU));
 		if (total > 0f) {
-			for (int k = 0; k < 3; k++) target[k] += (contact[k] / total - target[k]) * best;
+			for (int k = 0; k < 3; k++) target[k] += (contact[k] / total - target[k]) * limb.contact;
 		}
 		pushOutOfBody(target);
 		return target;
@@ -525,6 +851,12 @@ public final class PoseSolver {
 		return new float[] {raw[0], raw[1], sign * z};
 	}
 
+	/** Calibrated length averaged over both arms: people are symmetrical, elbow tracking isn't quite. */
+	private float armLength(Segment left, Segment right) {
+		float l = calibratedLength(left), r = calibratedLength(right);
+		return l > 0f && r > 0f ? (l + r) / 2 : Math.max(l, r);
+	}
+
 	private float calibratedLength(Segment s) {
 		return calibration == null ? 0f : calibration.length(s);
 	}
@@ -538,6 +870,32 @@ public final class PoseSolver {
 		float[] bendDir;
 		/** 0..1: how much the detected elbow is believed (see trustWrist). */
 		float elbowTrust = 1f;
+		/** Hand relative to the forearm, the last measurement of it, and seconds since the hand was last seen. */
+		final Quaternionf wrist = new Quaternionf(), wristSeen = new Quaternionf();
+		float handLost;
+		/** Whether the arm counts as out of the picture, and for how many seconds it has looked otherwise. */
+		boolean away = true;
+		float changing;
+		final ArmDepth depth = new ArmDepth();
+		/** This frame's close-up hand (may be null), how much the arm is thrown at the camera (0..1), and which way. */
+		HandResult hand;
+		final Reach reach = new Reach();
+		float reaching;
+		float[] straight;
+		/** Last steady upper arm and forearm (torso space), 0..1 trust in a forearm that just came back,
+		 *  and whether the last frame was an unconfirmed leap. */
+		float[] up, fore;
+		float foreTrust = 1f;
+		boolean leaping;
+		/** Depth is the noisiest axis: steady when still, but opens up quickly for a punch. */
+		final OneEuroFilter upperDz = new OneEuroFilter(0.8f, 0.8f, 1f), lowerDz = new OneEuroFilter(0.8f, 0.8f, 1f);
+		/** Recent top speed of the hand relative to the shoulders (metres/second), and where it was. */
+		float handSpeed;
+		float[] lastHand;
+		/** 0..1: how much the hand is snapped onto the body right now (eased, so it never yanks). */
+		float contact;
+		/** Smoothed distance of the hand from the camera judged by its size; NaN = unknown. */
+		float handDepth = Float.NaN;
 		int upperSign = -1; // start "in front"
 		int lowerSign = -1;
 
@@ -630,6 +988,70 @@ public final class PoseSolver {
 	 * columns of the rotation matrix, decomposed in Minecraft's Z-Y-X order. Limited to what a spine
 	 * can do, so a tracking glitch can't fold the body in half.
 	 */
+	/** Hands cut off by the picture's edge look short too: a short forearm only counts this far inside it. */
+	private static final float REACH_MARGIN = 0.08f;
+	/** How far the chest follows a reaching arm: shoulder turned forward, and tipped forward (radians). */
+	private static final float REACH_TURN = 0.3f, REACH_TIP = 0.12f;
+	/** Leaning in: ignored below this (metres nearer than usual), typical shoulder width, waist-to-shoulder length,
+	 *  exaggeration, and the most it tips (radians). */
+	private static final float LEAN_DEAD_ZONE = 0.05f, SHOULDER_WIDTH = 0.36f, LEAN_TORSO = 0.45f, LEAN_GAIN = 1.6f, LEAN_MAX = 0.6f;
+	/** Seconds to notice a lean, and over which the usual sitting distance is averaged. */
+	private static final float LEAN_TAU = 0.1f, SEAT_TAU = 20f;
+	/** The animation boosts torso rotation by this much at the default setting (see MocapAnimation). */
+	private static final float TORSO_SHOWN = 1.4f;
+
+	/** Usual size (pixels) of the shoulders and face, how long that was averaged, and the lean now (metres). */
+	private float usualShoulders, usualFace, seatedFor, lean;
+
+	/**
+	 * Brings the chest into forward motion. A reaching arm pulls its shoulder along, and sitting closer to
+	 * the camera than usual is a lean: with the hips out of view that is the only sign of one. Head and arms
+	 * are measured relative to the chest, so they are turned back to keep pointing where they did.
+	 */
+	private void leanIn(PoseResult p, Basis torso, float hipWeight, EnumMap<BodyPart, PartPose> parts) {
+		// Raised hands make the shoulders look narrower and a hand on the face confuses the face, so a lean
+		// only counts as far as both agree.
+		float facing = Math.max(0.5f, Math.abs(torso.x[0])); // turned shoulders look narrower too
+		float shoulders = apart(p, LEFT_SHOULDER, RIGHT_SHOULDER) / facing;
+		float face = apart(p, LEFT_EYE, RIGHT_EYE) + apart(p, LEFT_EYE, MOUTH_LEFT) + apart(p, RIGHT_EYE, MOUTH_RIGHT);
+		if (shoulders > 20f && face > 10f) {
+			seatedFor = Math.min(SEAT_TAU, seatedFor + frameDt);
+			float learn = frameDt / Math.max(frameDt, seatedFor);
+			if (usualFace <= 0f) learn = 1f;
+			if (lean > LEAN_DEAD_ZONE) learn = Math.min(learn, frameDt / SEAT_TAU); // a lean isn't a new seat, unless it lasts
+			usualShoulders += (shoulders - usualShoulders) * learn;
+			usualFace += (face - usualFace) * learn;
+			float closer = 1f - Math.max(usualShoulders / shoulders, usualFace / face); // share of the distance
+			lean += (closer * focal * SHOULDER_WIDTH / usualShoulders - lean) * (1f - (float) Math.exp(-frameDt / LEAN_TAU));
+		}
+		float right = limbs.get(BodyPart.RIGHT_ARM).reaching, left = limbs.get(BodyPart.LEFT_ARM).reaching;
+		float tip = Math.min(LEAN_MAX, (float) Math.asin(clamp01((lean - LEAN_DEAD_ZONE) * LEAN_GAIN / LEAN_TORSO))) * (1f - hipWeight)
+				+ REACH_TIP * Math.max(left, right);
+		float turn = REACH_TURN * (left - right);
+		if (tip < 1e-3f && Math.abs(turn) < 1e-3f) return;
+
+		PartPose t = parts.get(BodyPart.TORSO);
+		PartPose moved = new PartPose(Math.min(TORSO_PITCH_FORWARD, t.pitch() + tip), clampRange(t.yaw() + turn, -TORSO_YAW, TORSO_YAW), t.roll(), 0f, true);
+		parts.put(BodyPart.TORSO, moved);
+		Quaternionf back = shown(moved).conjugate().mul(shown(t));
+		for (BodyPart part : new BodyPart[] {BodyPart.HEAD, BodyPart.RIGHT_ARM, BodyPart.LEFT_ARM}) {
+			PartPose a = parts.get(part);
+			if (!a.visible()) continue;
+			Vector3f e = new Quaternionf(back).mul(new Quaternionf().rotationZYX(a.roll(), a.yaw(), a.pitch())).getEulerAnglesZYX(new Vector3f());
+			parts.put(part, new PartPose(e.x, e.y, e.z, a.bend(), true, a.wrist()));
+		}
+	}
+
+	/** Distance between two landmarks in the picture (pixels). */
+	private static float apart(PoseResult p, int a, int b) {
+		return (float) Math.hypot(p.imageX()[a] - p.imageX()[b], p.imageY()[a] - p.imageY()[b]);
+	}
+
+	/** Torso rotation as the animation will show it. */
+	private static Quaternionf shown(PartPose t) {
+		return new Quaternionf().slerp(new Quaternionf().rotationZYX(t.roll(), t.yaw(), t.pitch()), TORSO_SHOWN);
+	}
+
 	private PartPose torsoPose(Basis b, boolean hipsVisible, float bodyYaw) {
 		// Express the torso in the game's upright frame: undo the camera's tilt measured in calibration,
 		// then the whole body's turn, so what is left is the twist above the hips.
@@ -744,6 +1166,13 @@ public final class PoseSolver {
 	/** Orthonormal body frame: x → subject's left, y → down (shoulders → hips), z → behind. */
 	private record Basis(float[] x, float[] y, float[] z) {
 		static final Basis WORLD = new Basis(new float[] {1, 0, 0}, new float[] {0, 1, 0}, new float[] {0, 0, 1});
+
+		float[] toWorld(float[] v) {
+			return new float[] {
+					x[0] * v[0] + y[0] * v[1] + z[0] * v[2],
+					x[1] * v[0] + y[1] * v[1] + z[1] * v[2],
+					x[2] * v[0] + y[2] * v[1] + z[2] * v[2]};
+		}
 
 		float[] toLocal(float[] v) {
 			return new float[] {dot(v, x), dot(v, y), dot(v, z)};

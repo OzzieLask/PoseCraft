@@ -118,3 +118,10 @@ publishing {
 		// retrieving dependencies.
 	}
 }
+
+configurations { relTest }
+dependencies { productionRuntimeMods "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}" }
+tasks.register("relTest", net.fabricmc.loom.task.prod.ClientProductionRunTask) {
+	runDir = file("build/reltest")
+	programArgs.addAll("--quickPlaySingleplayer", "MoCap Testing")
+}

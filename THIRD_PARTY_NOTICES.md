@@ -13,6 +13,15 @@ From Google's MediaPipe (https://github.com/google-ai-edge/mediapipe), converted
 to ONNX by Unity. Licensed under the Apache License, Version 2.0. The full
 license text is in `licenses/LICENSE-Apache-2.0.txt`.
 
+## MediaPipe Hands model
+
+File: `assets/posecraft/models/hand_landmarks_detector.onnx`
+
+From Google's MediaPipe, converted to ONNX by the OpenCV Zoo
+(https://github.com/opencv/opencv_zoo, `handpose_estimation_mediapipe`).
+Licensed under the Apache License, Version 2.0
+(`licenses/LICENSE-Apache-2.0.txt`).
+
 ## ONNX Runtime
 
 Microsoft ONNX Runtime (https://github.com/microsoft/onnxruntime). Licensed

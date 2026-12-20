@@ -16,8 +16,23 @@ public record PoseFrame(long timestampNanos, Map<BodyPart, PartPose> parts, Root
 	 * Rotation in radians (pitch, yaw, roll), the bend angle of the limb's middle joint
 	 * (elbow / knee), and whether the tracker could see this part.
 	 */
-	public record PartPose(float pitch, float yaw, float roll, float bend, boolean visible) {
+	public record PartPose(float pitch, float yaw, float roll, float bend, boolean visible, Wrist wrist) {
 		public static final PartPose HIDDEN = new PartPose(0, 0, 0, 0, false);
+
+		public PartPose(float pitch, float yaw, float roll, float bend, boolean visible) {
+			this(pitch, yaw, roll, bend, visible, Wrist.STRAIGHT);
+		}
+
+		public PartPose withWrist(Wrist w) { return new PartPose(pitch, yaw, roll, bend, visible, w); }
+	}
+
+	/**
+	 * How the hand is turned relative to the forearm, as a rotation axis times its angle (radians) in
+	 * the forearm's own axes: y runs along it towards the hand, -z is the side the elbow folds
+	 * towards. Straight: the hand continues the forearm with the thumb side towards -z.
+	 */
+	public record Wrist(float x, float y, float z) {
+		public static final Wrist STRAIGHT = new Wrist(0, 0, 0);
 	}
 
 	/**

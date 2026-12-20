@@ -6,6 +6,8 @@ import com.posecraft.client.capture.WebcamCapture;
 import com.posecraft.client.debug.TrackingRecorder;
 import com.posecraft.client.preview.PreviewFrame;
 import com.posecraft.client.tracking.BlazePoseTracker;
+import com.posecraft.client.tracking.HandResult;
+import com.posecraft.client.tracking.HandTracker;
 import com.posecraft.client.tracking.Calibration;
 import com.posecraft.client.tracking.Calibrator;
 import java.nio.file.Path;
@@ -31,6 +33,7 @@ public final class MocapController {
 
 	private static volatile Worker worker;
 	private static BlazePoseTracker tracker; // created once on first use, reused across toggles
+	private static HandTracker handTracker;
 	private static Calibration calibration;
 	private static boolean calibrationLoaded;
 
@@ -143,6 +146,11 @@ public final class MocapController {
 		calibration = c;
 		calibrationLoaded = true;
 		c.save(calibrationFile());
+	}
+
+	private static synchronized HandTracker handTracker() throws Exception {
+		if (handTracker == null) handTracker = new HandTracker();
+		return handTracker;
 	}
 
 	private static synchronized BlazePoseTracker tracker() throws Exception {
@@ -260,6 +268,8 @@ public final class MocapController {
 				camera = WebcamCapture.open(cameraInfo);
 				BlazePoseTracker tracker = tracker();
 				tracker.reset();
+				HandTracker handTracker = handTracker();
+				handTracker.reset();
 				PoseSolver solver = new PoseSolver();
 				LandmarkSmoother smoother = new LandmarkSmoother();
 				Calibration saved = calibration();
@@ -296,6 +306,7 @@ public final class MocapController {
 
 					long t0 = System.nanoTime();
 					PoseResult result = tracker.process(frame);
+					HandResult.Pair hands = handTracker.process(frame, result);
 					inferNs += System.nanoTime() - t0;
 					frames++;
 
@@ -314,8 +325,11 @@ public final class MocapController {
 							smoother.reset(); // the sides swapped: don't blend across the switch
 							wasMirrored = mirror;
 						}
-						smoothed = smoother.smooth(mirror ? result.mirrored(frame.width()) : result, now);
-						lastPose = solver.solve(smoothed, now);
+						PoseResult body = hands.refine(result);
+						smoothed = smoother.smooth(mirror ? body.mirrored(frame.width()) : body, now);
+						if (mirror) hands = hands.mirrored(frame.width());
+						solver.setFrameSize(frame.width(), frame.height());
+						lastPose = solver.solve(smoothed, hands, now);
 						MocapState.publish(lastPose);
 						for (int i = 0; i < seen.length; i++) seen[i] = solver.seen(i);
 					} else {

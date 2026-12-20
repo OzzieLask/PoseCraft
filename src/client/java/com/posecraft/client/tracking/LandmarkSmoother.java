@@ -13,7 +13,7 @@ public final class LandmarkSmoother {
 	private static final float Z_MIN_CUTOFF = 0.6f, Z_BETA = 1.5f;
 	private static final float D_CUTOFF = 1.0f;
 	/** Image points are in pixels, so beta is per pixel/second. */
-	private static final float IMG_MIN_CUTOFF = 1.2f, IMG_BETA = 0.006f;
+	private static final float IMG_MIN_CUTOFF = 1.2f, IMG_BETA = 0.015f;
 
 	private final OneEuroFilter[] filters = new OneEuroFilter[PoseResult.COUNT * 3];
 	private final OneEuroFilter[] imageFilters = new OneEuroFilter[PoseResult.COUNT * 2];

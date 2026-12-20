@@ -40,6 +40,18 @@ public final class MocapAnimation implements IAnimation {
 	 * The torso is heavier and slower than the limbs; the head is quickest.
 	 */
 	private static final float LIMB_HZ = 3.5f, LIMB_DAMPING = 0.6f;
+	/**
+	 * Arms run about one webcam frame behind, so the path between two tracked poses is known and the arm
+	 * glides along it instead of chasing 20 separate steps a second. (Predicting ahead from the hand's
+	 * speed was quicker but three times as harsh: it read as twitching.) A soft spring on top gives
+	 * the arm weight. The delay adapts to the camera's speed, within these limits (seconds).
+	 */
+	private static final float ARM_HZ = 3.5f, ARM_DAMPING = 0.7f;
+	/** Arms thrown out in front speed up by this much, so punches and points snap. */
+	private static final float REACH_SNAP = 0.7f;
+	private static final float GLIDE_MARGIN = 0.015f, GLIDE_MIN = 0.04f, GLIDE_MAX = 0.11f;
+	/** Wrists move with the same weight as the arm they are on. The whole forearm shows them, so no boost. */
+	private static final float WRIST_BOOST = 0f, WRIST_MAX = (float) Math.toRadians(110);
 	private static final float TORSO_HZ = 2.5f, TORSO_DAMPING = 0.7f;
 	private static final float HEAD_HZ = 4.0f, HEAD_DAMPING = 0.65f;
 	/**
@@ -85,6 +97,10 @@ public final class MocapAnimation implements IAnimation {
 
 	private final PoseSource source;
 	private final EnumMap<BodyPart, Smoothed> state = new EnumMap<>(BodyPart.class);
+	/** The hands' rotation relative to their forearms. */
+	private final Map<BodyPart, Smoothed> wrists = new EnumMap<>(Map.of(
+			BodyPart.RIGHT_ARM, new Smoothed(ARM_HZ, ARM_DAMPING, WRIST_BOOST, WRIST_MAX, false, true),
+			BodyPart.LEFT_ARM, new Smoothed(ARM_HZ, ARM_DAMPING, WRIST_BOOST, WRIST_MAX, false, true)));
 	private long lastNanos = System.nanoTime();
 	/** This frame's upper-body rotation around the waist (identity when the torso isn't tracked). */
 	private final Quaternionf torso = new Quaternionf();
@@ -105,7 +121,7 @@ public final class MocapAnimation implements IAnimation {
 			Smoothed sm = switch (part) {
 				case TORSO -> new Smoothed(TORSO_HZ, TORSO_DAMPING, TORSO_BOOST, TORSO_MAX, false);
 				case HEAD -> new Smoothed(HEAD_HZ, HEAD_DAMPING, HEAD_BOOST, HEAD_MAX, false);
-				case RIGHT_ARM, LEFT_ARM -> new Smoothed(LIMB_HZ, LIMB_DAMPING, ARM_BOOST, (float) Math.PI, true);
+				case RIGHT_ARM, LEFT_ARM -> new Smoothed(ARM_HZ, ARM_DAMPING, ARM_BOOST, (float) Math.PI, true, true);
 				default -> new Smoothed(LIMB_HZ, LIMB_DAMPING, 0f, (float) Math.PI, true);
 			};
 			state.put(part, sm);
@@ -147,9 +163,22 @@ public final class MocapAnimation implements IAnimation {
 			}
 			// Briefly hold the last seen pose through short tracking dropouts instead of fading.
 			boolean drive = enabled && s.held != null && now - s.lastSeen < HOLD_NANOS;
+			Smoothed wrist = wrists.get(e.getKey());
+			if (drive && wrist != null) {
+				PartPose hand = wristPose(s.held.wrist());
+				wrist.exaggeration = exaggeration;
+				if (s.weight < 0.01f) wrist.snapTo(hand);
+				else {
+					wrist.track(hand, frame.timestampNanos());
+					wrist.follow(hand, dt, now);
+				}
+			}
 			if (drive) {
 				if (s.weight < 0.01f) s.snapTo(s.held); // first sight: start from the real pose
-				else s.follow(s.held, dt);
+				else {
+					if (s.glide) s.track(s.held, frame.timestampNanos());
+					s.follow(s.held, dt, now);
+				}
 			}
 			s.weight += ((drive ? 1f : 0f) - s.weight) * fade;
 		}
@@ -219,6 +248,16 @@ public final class MocapAnimation implements IAnimation {
 		// elbows fold forwards, so arm bends go in negative (confirmed in-game).
 		float bend = part == BodyPart.RIGHT_ARM || part == BodyPart.LEFT_ARM ? -s.bend : s.bend;
 		bone.bend += (bend - bone.bend) * s.weight;
+		Smoothed wrist = wrists.get(part);
+		if (wrist != null) Wrists.turn(new Quaternionf().slerp(wrist.rotation, s.weight));
+	}
+
+	/** A wrist rotation as plain angles, so it can be smoothed like any other part. */
+	private PartPose wristPose(PoseFrame.Wrist w) {
+		float angle = (float) Math.sqrt(w.x() * w.x() + w.y() * w.y() + w.z() * w.z());
+		if (angle < 1e-4f) return new PartPose(0, 0, 0, 0, true);
+		q.fromAxisAngleRad(w.x() / angle, w.y() / angle, w.z() / angle, angle).getEulerAnglesZYX(euler);
+		return new PartPose(euler.x, euler.y, euler.z, 0, true);
 	}
 
 	/** A damped spring on one number (whole-body turn or lift), sped up by the smoothness setting. */
@@ -271,15 +310,29 @@ public final class MocapAnimation implements IAnimation {
 		/** Angular velocity (rad/s, axis * speed). */
 		private final Vector3f velocity = new Vector3f();
 		private final Quaternionf target = new Quaternionf();
-		private final Quaternionf error = new Quaternionf();
 		private final Quaternionf step = new Quaternionf();
 		private final Vector3f e = new Vector3f();
 		long lastSeen;
 		/** When the part last came into view (0 while hidden). */
 		long visibleSince;
 		PartPose held;
+		/** Whether to glide between tracked poses (arms) or follow the newest one. */
+		final boolean glide;
+		/** The last few tracked poses, oldest first, and when each was captured. */
+		private final PartPose[] samples = new PartPose[4];
+		private final long[] times = new long[4];
+		private int count;
+		/** Smoothed time between webcam frames (seconds). */
+		private float frameGap = 0.05f;
+		private final Quaternionf next = new Quaternionf();
+		private final Quaternionf between = new Quaternionf();
 
 		Smoothed(float hz, float dampingRatio, float boost, float maxAngle, boolean limb) {
+			this(hz, dampingRatio, boost, maxAngle, limb, false);
+		}
+
+		Smoothed(float hz, float dampingRatio, float boost, float maxAngle, boolean limb, boolean glide) {
+			this.glide = glide;
 			float w = (float) (2 * Math.PI * hz);
 			this.stiffness = w * w;
 			this.damping = 2 * dampingRatio * w;
@@ -294,35 +347,84 @@ public final class MocapAnimation implements IAnimation {
 			setTarget(p);
 			rotation.set(target);
 			velocity.zero();
+			count = 0;
 		}
 
-		void follow(PartPose p, float dt) {
-			setTarget(p);
+		/** Remembers each new tracked pose. */
+		void track(PartPose p, long capturedNanos) {
+			if (count > 0 && (p == samples[count - 1] || capturedNanos <= times[count - 1])) return;
+			if (count > 0) {
+				float gap = (capturedNanos - times[count - 1]) / 1e9f;
+				if (gap < 0.2f) frameGap += (gap - frameGap) * 0.1f;
+			}
+			if (count == samples.length) {
+				System.arraycopy(samples, 1, samples, 0, count - 1);
+				System.arraycopy(times, 1, times, 0, count - 1);
+				count--;
+			}
+			samples[count] = p;
+			times[count++] = capturedNanos;
+		}
+
+		/** Sets the target to where the tracked path was a moment ago; returns the bend there. */
+		private float glideTarget(long now) {
+			long at = now - (long) (Math.max(GLIDE_MIN, Math.min(GLIDE_MAX, frameGap + GLIDE_MARGIN)) * 1e9f);
+			int i = count - 1;
+			while (i > 0 && times[i] > at) i--;
+			setTarget(samples[i]);
+			if (i == count - 1 || at <= times[i]) return samples[i].bend();
+			float u = (float) ((double) (at - times[i]) / (times[i + 1] - times[i]));
+			next.set(target);
+			setTarget(samples[i + 1]);
+			next.slerp(target, u, target);
+			return samples[i].bend() + (samples[i + 1].bend() - samples[i].bend()) * u;
+		}
+
+		/** Rotation from one orientation to another as axis * angle, the short way round. */
+		private void rotationBetween(Quaternionf from, Quaternionf to, Vector3f out) {
+			to.mul(from.conjugate(between), between);
+			if (between.w < 0) between.set(-between.x, -between.y, -between.z, -between.w);
+			float angle = 2f * (float) Math.acos(Math.min(1f, between.w));
+			float sin = (float) Math.sqrt(Math.max(0f, 1f - between.w * between.w));
+			if (sin > 1e-5f) out.set(between.x, between.y, between.z).mul(angle / sin);
+			else out.zero();
+		}
+
+		void follow(PartPose p, float dt, long now) {
+			float targetBend;
+			if (glide && count > 0) {
+				targetBend = glideTarget(now);
+			} else {
+				setTarget(p);
+				targetBend = p.bend();
+			}
 			// The smoothness setting scales the spring's speed: stiffness by s², damping by s, so the
 			// amount of overshoot stays the same.
-			float s = PoseCraftConfig.get().springScale();
+			float s = PoseCraftConfig.get().springScale() * (glide ? 1f + REACH_SNAP * forward(p) : 1f);
 			float stiffness = this.stiffness * s * s, damping = this.damping * s;
 			// Small fixed steps keep the spring stable at low frame rates.
 			int steps = Math.max(1, (int) Math.ceil(dt * s / (1f / 120f)));
 			float h = dt / steps;
 			for (int i = 0; i < steps; i++) {
 				// Rotation still to go, as axis * angle (short way round).
-				target.mul(rotation.conjugate(error), error);
-				if (error.w < 0) error.set(-error.x, -error.y, -error.z, -error.w);
-				float angle = 2f * (float) Math.acos(Math.min(1f, error.w));
-				float sin = (float) Math.sqrt(Math.max(0f, 1f - error.w * error.w));
-				if (sin > 1e-5f) e.set(error.x, error.y, error.z).mul(angle / sin);
-				else e.zero();
-				velocity.fma(stiffness * h, e).mul(1f - damping * h);
+				rotationBetween(rotation, target, e);
+				velocity.mul(1f - damping * h).fma(stiffness * h, e);
 				float speed = velocity.length();
 				if (speed > 1e-6f) {
 					rotation.premul(step.fromAxisAngleRad(velocity.x / speed, velocity.y / speed, velocity.z / speed, speed * h));
 					rotation.normalize();
 				}
-				bendVelocity += (stiffness * (p.bend() - bend) - damping * bendVelocity) * h;
+				bendVelocity += (stiffness * (targetBend - bend) - damping * bendVelocity) * h;
 				bend += bendVelocity * h;
 			}
 			bend = Math.max(0f, bend); // an overshooting elbow mustn't fold backwards
+		}
+
+		/** 0..1: how straight out in front an arm pose is. */
+		private float forward(PartPose p) {
+			e.set(0, 0.4f + 0.6f * (float) Math.cos(p.bend()), -0.6f * (float) Math.sin(p.bend()));
+			next.rotationZYX(p.roll(), p.yaw(), p.pitch()).transform(e);
+			return Math.max(0f, Math.min(1f, (-e.z - 0.7f) / 0.25f));
 		}
 
 		/** Target rotation for a tracked pose, with exaggeration applied. */

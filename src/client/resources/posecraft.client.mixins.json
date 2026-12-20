@@ -1,0 +1,16 @@
+{
+	"required": true,
+	"minVersion": "0.8",
+	"package": "com.posecraft.client.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"AvatarAnimManagerMixin",
+		"BendableCuboidMixin",
+		"ItemInHandLayerMixin",
+		"PlayerBendHelperMixin",
+		"PlayerModelMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}
